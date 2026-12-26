@@ -139,8 +139,9 @@ def test_calendar_ring_blue_segment_on_top():
     # 课程段与总段同起点（都在 12 点方向起画），因此蓝段就是圆环的头一段
     assert 'class="cal-ring-course" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="10 100" transform="rotate(-90 10 10)"' in html
     assert "stroke-dashoffset" not in html
-    # 不向用户展示计算逻辑（提示里不出现占比）
-    assert "%" not in html and "共占" not in html
+    # 提示只展示任务/课程时长与最终占比，不暴露中间计算过程
+    assert "共占" not in html and "÷" not in html and "比例" not in html
+    assert "占时间轴" in html
 
 
 

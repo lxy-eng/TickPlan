@@ -226,6 +226,8 @@
     if (total <= 0) return 0;
     return Math.min(100, Math.max(1, Math.ceil(total * 100 / AXIS_SPAN - 1e-9)));
   }
+  // 蓝弧 = 课程时长 ÷（课程 + 任务计划）总时长；红/绿弧 =（课程 + 任务计划）÷ 总时间轴
+  // 调用方传入的 taskMinutes 必须是不含课程的净任务时长，否则课程会被重复计入。
   function dayOccupancy(taskMinutes, courseMinutes) {
     var task = Math.max(0, parseInt(taskMinutes, 10) || 0);
     var course = Math.max(0, parseInt(courseMinutes, 10) || 0);
@@ -2939,11 +2941,13 @@
         if (cell.inMonth) {
           var cMin = cell.courseMinutes || 0;
           if (cell.count || cMin) {
-            var occ = dayOccupancy(cell.minutes, cMin);
+            // cell.minutes 已含课程条目，需先扣除课程部分，避免总时长重复计入课程
+            var taskMin = Math.max(0, (cell.minutes || 0) - cMin);
+            var occ = dayOccupancy(taskMin, cMin);
             var pct = occ.totalPct;
             var cPct = occ.coursePct;
             var level = occ.busy ? 'busy' : 'free';
-            var tip = '任务 ' + fmtMin(cell.minutes) + (cMin ? ' · 课程 ' + fmtMin(cMin) : '');
+            var tip = '任务 ' + fmtMin(taskMin) + (cMin ? ' · 课程 ' + fmtMin(cMin) : '') + ' · 占时间轴 ' + pct + '%';
             // 底色：灰色整环；有任务才画红/绿总占比段
             // 课程段（蓝）从同一起点起画且最后绘制：始终是圆环的头一段，不会跑到中间或末尾
             var fillArc = cell.minutes

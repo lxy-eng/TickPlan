@@ -133,3 +133,32 @@ def test_plan_persistence_and_stats_export(store):
     assert stats["total"] == 1 and stats["todo"] == 1 and stats["pending_minutes"] == 120
     header = core.tasks_to_csv(tasks).decode("utf-8-sig").splitlines()[0]
     assert header.startswith("编号,标题,科目")
+
+
+def test_calendar_ring_arc_lengths_follow_ratio_rule(store):
+    """圆环弧长规则：蓝弧 = 课程 ÷（课程+任务）总时长；红/绿弧 = 总时长 ÷ 总时间轴；蓝弧覆盖在上层。"""
+    import re as _re
+
+    courses = _course(store)                                    # 周一 08:00–09:40 = 100 分钟
+    db.add_slot(0, "18:00", "22:00", db_path=store)
+    tasks = _task(store)                                        # 120 分钟
+    target = date(2026, 12, 28)
+    raw = core.course_occurrences_by_date(courses, _sem(store)["start_date"], target, target)
+    blocks = app._course_axis_blocks(raw[target])
+    items = app._course_calendar_items({target.isoformat(): blocks})
+    grid = core.build_calendar(2026, 12, tasks + items, today=target)
+    cell = [c for w in grid["weeks"] for c in w if c["date"] == target.isoformat()][0]
+    course_min = sum(core.minute_of_day(b["end"]) - core.minute_of_day(b["start"]) for b in blocks)
+    assert course_min == 100
+    # 网格分钟已含课程条目 → 圆环计算需先扣除课程，避免重复计入
+    assert cell["minutes"] == 220
+    html = app._cal_cell_html(cell, course_min)
+    arcs = [int(x) for x in _re.findall(r'stroke-dasharray="(\d+) 100"', html)]
+    assert arcs == [22, 10], f"期望 红/绿弧 22%、蓝弧 10%，实际 {arcs}"
+    # 总时长 220 / 时间轴 1020 = 21.6% → 22%；蓝弧 = 22% × 100/220 = 10%
+    occ = core.day_occupancy(cell["minutes"] - course_min, course_min)
+    assert occ["total_minutes"] == 220 and occ["total_pct"] == 22
+    assert occ["course_pct"] == 10 and occ["busy"] is False
+    # 蓝弧必须画在总弧之后（覆盖在上层），且两者同起点
+    assert html.index('cal-ring-fill') < html.index('cal-ring-course')
+    assert 'stroke-dashoffset' not in html

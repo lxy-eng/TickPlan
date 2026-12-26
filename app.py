@@ -897,8 +897,11 @@ def _cal_cell_html(cell: dict, course_minutes: int = 0) -> str:
         f'<span class="cal-day">{cell["day"]}</span>',
     ]
     if cell["in_month"]:
-        minutes = int(cell.get("minutes") or 0)
+        # cell["minutes"] 已含课程条目（课程按日历项计入），故任务时长需先扣除课程部分，
+        # 否则课程会被重复计入总时长，红/绿弧长度偏大。
+        total_in_cell = int(cell.get("minutes") or 0)
         course_min = max(0, int(course_minutes or 0))
+        minutes = max(0, total_in_cell - course_min)
         if minutes or course_min:
             occ = day_occupancy(minutes, course_min)
             total_pct = int(occ["total_pct"])
@@ -907,6 +910,7 @@ def _cal_cell_html(cell: dict, course_minutes: int = 0) -> str:
             tip_bits = [f"任务 {format_minutes(minutes)}"]
             if course_min:
                 tip_bits.append(f"课程 {format_minutes(course_min)}")
+            tip_bits.append(f"占时间轴 {total_pct}%")
             tip = _esc(" · ".join(tip_bits))
             # 底色：灰色整环；有任务才画红/绿总占比段
             # 课程段（蓝）从同一起点起画，且最后绘制：始终是圆环的头一段，不会跑到中间或末尾
