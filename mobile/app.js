@@ -3366,6 +3366,157 @@
       if (event.target === el) closeModal();
       return;
     }
+    if (action === 'nav' || action === 'goto-tasks' || action === 'goto-plan' || action === 'goto-slots') {
+      state.page = action === 'goto-tasks' ? 'tasks' : (action === 'goto-plan' || action === 'goto-slots') ? 'tasks' : el.getAttribute('data-page');
+      state.showAddForm = false;
+      state.slotsOpen = action === 'goto-slots';
+      render();
+      return;
+    }
+    if (action === 'nav-home') { state.page = 'home'; render(); return; }
+    if (action === 'ai-test') {
+      if (el.getAttribute('data-busy') === '1') return;
+      el.setAttribute('data-busy', '1');
+      el.disabled = true;
+      el.textContent = '正在验证…';
+      var out = document.getElementById('ai-test-result');
+      if (out) out.innerHTML = '';
+      testAiConnection().then(function (r) {
+        el.removeAttribute('data-busy');
+        el.disabled = false;
+        el.textContent = '测试 AI 连接';
+        if (out) out.innerHTML = '<div class="note' + (r.ok ? '' : ' warning') + '"><div class="note-body">' + esc(r.message) + '</div></div>';
+        toast(r.message, r.ok ? 'success' : 'warning');
+      });
+      return;
+    }
+
+    if (action === 'bd-add') {
+      var curBd = state.breakdown;
+      if (!curBd) return;
+      var picks = $$('input[data-bd-index]').filter(function (c) { return c.checked; });
+      if (!picks.length) { toast('请至少勾选一个子任务。', 'warning'); return; }
+      var nowBd = new Date();
+      var built = [], bdErrs = [];
+      picks.forEach(function (c) {
+        var sub = curBd.subtasks[parseInt(c.getAttribute('data-bd-index'), 10)];
+        if (!sub) return;
+        var vRes = validateTaskInput({
+          title: truncate(curBd.goal + '：' + sub.title, 40), subject: curBd.subject, kind: curBd.kind, priority: 'medium',
+          minutes: sub.minutes, deadline: curBd.deadline, notes: '拆自「' + truncate(curBd.goal, 30) + '」', start: '', end: ''
+        }, nowBd);
+        if (vRes.errors.length) { vRes.errors.forEach(function (e) { bdErrs.push(e); }); }
+        else built.push(vRes.cleaned);
+      });
+      if (bdErrs.length) { toast(bdErrs[0], 'warning'); return; }
+      built.forEach(function (c) { addTask(c); });
+      state.breakdown = null; state.bdForm = null;
+      state.drafts = []; state.showAddForm = false; state.page = 'tasks';
+      toast('已把 ' + built.length + ' 个子任务加入任务清单。', 'success');
+      render();
+      return;
+    }
+
+    if (action === 'bd-cancel') {
+      state.breakdown = null; state.bdForm = null;
+      render();
+      return;
+    }
+
+    if (action === 'cal-prev' || action === 'cal-next' || action === 'cal-today') {
+      var nowC = new Date();
+      if (action === 'cal-today') {
+        state.calYear = nowC.getFullYear(); state.calMonth = nowC.getMonth() + 1; state.calDay = dateKey(nowC);
+      } else {
+        var cy = state.calYear, cm = state.calMonth + (action === 'cal-next' ? 1 : -1);
+        if (cm < 1) { cm = 12; cy -= 1; }
+        if (cm > 12) { cm = 1; cy += 1; }
+        state.calYear = cy; state.calMonth = cm;
+        state.calDay = (nowC.getFullYear() === cy && nowC.getMonth() + 1 === cm) ? dateKey(nowC) : (cy + '-' + pad(cm) + '-01');
+      }
+      refreshTaskView();
+      return;
+    }
+
+    if (action === 'cal-prev' || action === 'cal-next' || action === 'cal-today') {
+      var nowC = new Date();
+      if (action === 'cal-today') {
+        state.calYear = nowC.getFullYear(); state.calMonth = nowC.getMonth() + 1; state.calDay = dateKey(nowC);
+      } else {
+        var cy = state.calYear, cm = state.calMonth + (action === 'cal-next' ? 1 : -1);
+        if (cm < 1) { cm = 12; cy -= 1; }
+        if (cm > 12) { cm = 1; cy += 1; }
+        state.calYear = cy; state.calMonth = cm;
+        state.calDay = (nowC.getFullYear() === cy && nowC.getMonth() + 1 === cm) ? dateKey(nowC) : (cy + '-' + pad(cm) + '-01');
+      }
+      refreshTaskView();
+      return;
+    }
+
+    if (action === 'cal-select') {
+      var selDate = el.getAttribute('data-date');
+      if (selDate) {
+        state.calDay = selDate;
+        var dp = selDate.split('-');
+        state.calYear = parseInt(dp[0], 10);
+        state.calMonth = parseInt(dp[1], 10);
+        refreshTaskView();
+      }
+      return;
+    }
+
+    if (action === 'cal-prev' || action === 'cal-next' || action === 'cal-today') {
+      var nowC = new Date();
+      if (action === 'cal-today') {
+        state.calYear = nowC.getFullYear(); state.calMonth = nowC.getMonth() + 1; state.calDay = dateKey(nowC);
+      } else {
+        var cy = state.calYear, cm = state.calMonth + (action === 'cal-next' ? 1 : -1);
+        if (cm < 1) { cm = 12; cy -= 1; }
+        if (cm > 12) { cm = 1; cy += 1; }
+        state.calYear = cy; state.calMonth = cm;
+        state.calDay = (nowC.getFullYear() === cy && nowC.getMonth() + 1 === cm) ? dateKey(nowC) : (cy + '-' + pad(cm) + '-01');
+      }
+      refreshTaskView();
+      return;
+    }
+
+    if (action === 'export-csv') { exportCsv(); return; }
+
+    if (action === 'horizon') { state.horizon = parseInt(el.getAttribute('data-value'), 10) || 7; render(); return; }
+
+    if (action === 'task-delete') {
+      var task = null;
+      loadTasks().forEach(function (x) { if (String(x.id) === String(id)) task = x; });
+      openModal('<h3>删除这条任务？</h3><div class="sheet-sub">' + esc(task ? task.title : '') + ' 将从本机删除，此操作不可撤销。</div>' +
+        '<div class="btn-row"><button class="btn danger" type="button" data-action="confirm-task-delete" data-id="' + esc(id) + '">确认删除</button>' +
+        '<button class="btn" type="button" data-action="close-modal">取消</button></div>');
+      return;
+    }
+
+    if (action === 'task-priority') {
+      changePriority(id);
+      return;
+    }
+
+    if (action === 'task-status') {
+      // 长按后同一手势抬手的 click 不当作完成切换
+      if (window.__suppressClick) { window.__suppressClick = false; return; }
+      var st = el.getAttribute('data-status');
+      var t = setTaskStatus(id, st);
+      if (t) {
+        if (st === 'done') toast('「' + t.title + '」已标记完成。', 'success');
+        else if (st === 'doing') toast('「' + t.title + '」已开始，切换到进行中。');
+        else toast('「' + t.title + '」已恢复为待开始。');
+      }
+      if (state.page === 'tasks') { refreshTaskView(); return; }
+      var keepY = window.scrollY || 0;
+      render();
+      window.scrollTo(0, keepY);
+      return;
+    }
+
+    if (action === 'toggle-add') { state.showAddForm = !state.showAddForm; render(); return; }
+
     if (action === 'goto-add') { state.page = 'tasks'; state.showAddForm = true; render(); return; }
     if (action === 'task-form-clear') {
       state.drafts = []; state.taskForm = null; state.showAddForm = false;
@@ -3379,18 +3530,15 @@
       return;
     }
 
+    if (action === 'set-priority') {
+      applyPriority(el.getAttribute('data-id'), el.getAttribute('data-priority'), el.getAttribute('data-course') === '1');
+      return;
+    }
     if (action === 'confirm-task-delete') {
       deleteTask(id);
       closeModal();
       toast('已删除任务。');
       if (state.page === 'tasks') refreshTaskView(); else render();
-      return;
-    }
-    if (action === 'toggle-vibrate') {
-      var tPrefs = loadTimerPrefs();
-      var savedVib = saveTimerPrefs({ vibrate: !tPrefs.vibrate });
-      toast('手机震动提醒已' + (savedVib.vibrate ? '开启' : '关闭') + '。', 'success');
-      render();
       return;
     }
     if (action === 'clear-key') {
