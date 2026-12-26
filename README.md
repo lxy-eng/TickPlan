@@ -1,5 +1,18 @@
 ## TickPlan · 1.0（主推手机移动端）
 
+## 1.0.1 稳定性修复（2026-12-26）
+
+- **修复移动端「所有按钮失效」**：脚本化清理曾误删 click 事件委托中的一批分支（`toggle-add` / `cal-prev` / `task-status` / `ai-test` / `export-csv` 等）以及 `nav` / `nav-home` 页面切换分支，导致 tab 与全部按钮无响应。已从原始完整版本逐分支补回，并补齐长按重要度的 `set-priority`。
+- **修复底部导航栏布局**：删除计时器页签后 tab 由 4 变 3，`.tabbar` 的 `grid-template-columns` 仍为 `repeat(4,1fr)`，导致三个按钮挤在左侧、右侧留白。已改为 `repeat(3,1fr)`，三页签等分铺满。
+- **新增回归防护**（`tests/test_regression_actions.py` / `tests/test_integrity.py` / `tests/test_end_to_end.py`）：
+  - 界面用到的每个 `data-action` 必须有对应实现分支；关键导航/操作分支不得缺失；
+  - Python 与 JS 两侧不得有「被调用但未定义」的函数；
+  - 底部导航栏栅格列数必须等于实际 tab 数；
+  - APK 内置资源必须与 `mobile/` 源码逐字节一致；
+  - 端到端业务闭环（课程 → 学习时间轴 → 任务 → 排程 → 课程优先冲突 → 自动完成 → 计划存取 → 统计/CSV）。
+- **验证**：`pytest` 119 passed；浏览器实测 44 个交互元素零报错、16 项核心交互全部通过、导航栏 3 等分满宽。
+
+
 ## TickPlan 1.0 现状
 
 - **形态**：主推手机移动端（Android APK，离线可用）；桌面 Streamlit 版作为可选的深度管理端。
