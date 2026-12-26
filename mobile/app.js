@@ -1,0 +1,4030 @@
+/* TickPlan Android 移动版 · 离线逻辑与 AI 桥接
+ * 数据保存在本机 localStorage；AI 请求经 AndroidBridge.postJson 发出，避开 WebView CORS。
+ * 未配置 Key 或调用失败时自动降级为本地规则排程与规则解析，不引入任何外部依赖。
+ */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ 常量
+  var SUBJECTS = ['高等数学', '大学英语', '程序设计', '专业课', '通识课', '考试冲刺', '其他'];
+  var KINDS = ['homework', 'review', 'preview', 'reading', 'project', 'exam'];
+  var KIND_LABELS = { homework: '作业', review: '复习', preview: '预习', reading: '阅读', project: '项目', exam: '考试' };
+  var PRIORITIES = ['high', 'medium', 'low'];
+  var PRIORITY_LABELS = { high: '高', medium: '中', low: '低' };
+  var PRIORITY_WEIGHT = { high: 2, medium: 1.5, low: 1 };
+  var STATUS_LABELS = { todo: '待开始', doing: '进行中', done: '已完成' };
+  var WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  var KEYS = { tasks: 'shixi_tasks_v1', slots: 'shixi_slots_v1', plan: 'shixi_plan_v1', settings: 'shixi_settings_v1', courses: 'shixi_courses_v1', prefs: 'shixi_prefs_v1', semesters: 'shixi_semesters_v1', timetable: 'shixi_timetable_v1', courseStates: 'shixi_course_states_v1' };
+  var MAX_BLOCK = 50, BREAK_MIN = 10, MIN_BLOCK = 10, HORIZON_DAYS = 7;
+  var DEFAULT_STUDY = 50, DEFAULT_REST = 10;
+  // 排程节奏：每学习 study 分钟 → 休息 rest 分钟（学习 10–120、休息 0–60，按 5 取整）
+  function normalizeRhythm(study, rest) {
+    function one(v, def, lo, hi) {
+      var n = Number(v);
+      if (!isFinite(n)) n = def;
+      n = Math.round(n / 5) * 5;
+      return Math.max(lo, Math.min(hi, n));
+    }
+    return { study: one(study, DEFAULT_STUDY, 10, 120), rest: one(rest, DEFAULT_REST, 0, 60) };
+  }
+  // 计划时间段包含休息：按「学习 study → 休息 rest」交替，最多能排多少分钟学习块（与 core.period_study_capacity 一致）
+  function periodStudyCapacity(startMin, endMin, studyMin, restMin) {
+    var rhythm = normalizeRhythm(studyMin, restMin);
+    if (startMin == null || endMin == null || endMin <= startMin) return 0;
+    var cursor = startMin, total = 0;
+    while (cursor + MIN_BLOCK <= endMin) {
+      var room = Math.min(rhythm.study, endMin - cursor);
+      if (room < MIN_BLOCK) break;
+      total += room;
+      cursor += room;
+      if (cursor + rhythm.rest + MIN_BLOCK <= endMin) cursor += rhythm.rest;
+      else break;
+    }
+    return total;
+  }
+  // 任务需要排入的学习总时长：带 start/end 时按时间段（含休息）的节奏容量计算，否则用 minutes
+  function taskStudyTarget(t, studyMin, restMin, busy) {
+    t = t || {};
+    var ps = minuteOf(t.start), pe = minuteOf(t.end);
+    if (ps != null && pe != null && pe > ps) {
+      // 时间段里若撞上固定课程，课程占用时间不能用来学习；扣掉后按各空闲区间分别算容量
+      var total = 0;
+      subtractBusyIntervals(ps, pe, busy).forEach(function (seg) {
+        total += periodStudyCapacity(seg[0], seg[1], studyMin, restMin);
+      });
+      return total;
+    }
+    return Math.max(0, parseInt(t.minutes, 10) || 0);
+  }
+
+
+  function loadPrefs() {
+    var raw = readStore(KEYS.prefs, null) || {};
+    return normalizeRhythm(raw.studyMinutes, raw.restMinutes);
+  }
+  function savePrefs(study, rest) {
+    var p = normalizeRhythm(study, rest);
+    writeStore(KEYS.prefs, { studyMinutes: p.study, restMinutes: p.rest });
+    return p;
+  }
+  function planPrompt(study, rest) {
+    return '你是「TickPlan」学习日程规划助手。请把未完成的学习任务安排进未来几天的可支配时段，并严格输出 JSON。\n\n' +
+      '硬性规则：\n' +
+      '1. 只能使用给定的 task_id；每个 block 必须完全落在某一天某个可支配时段窗口内（start ≥ 窗口开始，end ≤ 窗口结束），且不得与 courses 里的任何固定课程时间重叠；如果任务带有 start/end（用户给该任务指定的计划时间段），则必须落在它截止日期的 start–end 之内并同时避开课程；\n' +
+      '2. 本次排程节奏（用户设置）：学习时长 ' + study + ' 分钟 / 休息时长 ' + rest + ' 分钟。单个 block 时长以 ' + study + ' 分钟为准、不超过 ' + study + ' 分钟（任务剩余或尾段不足时可更短，但不少于 10 分钟）；同一任务的相邻 block 之间留 ' + rest + ' 分钟休息；带 start/end 的时间段**包含休息**，按「学习 ' + study + ' 分钟 → 休息 ' + rest + ' 分钟」自动交替切分（最后一段可不足 ' + study + ' 分钟），不要把休息时间排成 block；\n' +
+      '3. 所有 block 之间不得重叠；同一任务所有 block 的分钟数（学习时长）之和不得超过它的 target_study_minutes（没有该字段时用 minutes）；带 start/end 时 minutes 是整段时长（含休息），不能当作学习总时长；\n' +
+      '4. 尽量在截止时间 deadline 之前完成；优先安排高优先级（high）和截止更近的任务；不要把所有任务堆在同一天，尽量均匀分布；\n' +
+      '5. 已过截止时间或窗口不足的任务不要硬塞，放进 notes 说明；\n' +
+      '6. reason 不超过 30 字，说清为什么排在这个位置（例如“截止明天 22:00，先做第一段”）；summary 不超过 60 字，总结排程思路与提醒；\n' +
+      '7. courses 是用户该学期的固定课程（date / start / end / name）：任何学习 block 都不得与课程时间重叠；撞课时挪到其他空闲时段或缩短 / 放弃该块，并在 notes 说明。\n\n' +
+      '只输出一个 JSON 对象，不要 Markdown 或解释：\n' +
+      '{"summary":"排程思路","notes":"提醒或未排入说明，可空","blocks":[{"task_id":1,"date":"YYYY-MM-DD","start":"HH:MM","end":"HH:MM","reason":"原因"}]}';
+  }
+  var TASK_TEXT_PROMPT =     '你是「TickPlan」学习日程助手的任务录入助手。请从用户的一句话里提取三样东西：日期、时间段、内容（也就是任务标题），并严格输出 JSON。\n' +
+    '\n' +
+    '用户可能用任何口语、缩写、省略、倒装、方言、英文词、课程简称，甚至只说几个词。你是自然语言理解器，不是模板匹配器：按语义和常识理解，不要限定用户必须用什么句式，也不要要求句子里出现某些关键词（如「到」「开始」「点前」等）——意思到了就算数。\n' +
+    '\n' +
+    '怎么拆任务（以「时间段」为单位，不按任务内容拆分）：\n' +
+    '- 凡是用户在说「什么时候做、做到什么时候、哪一段时间用来做什么」（不论什么说法），就是一个时间段，就输出一条任务；同一个时间段里说了几件事、几个动作，必须合并成同一条任务，绝不要按事情拆开；\n' +
+    '- 同一件事说了几个时间段，就按时间段拆成几条任务，每条只带自己那个时间段；\n' +
+    '- 整句话没有表达任何时间段（只在说截止日期或截止时刻）时，只输出一条任务，把所有内容概括进这一条，绝不按「几件事」拆分；若提到多个截止时间，deadline 取最早的那个；\n' +
+    '- 没带时间的短句（如「大概 40 分钟」「还有背单词」）并入相邻的时间段任务，不要单独成条；\n' +
+    '- 只给一个时刻的说法（如「上午十点」「周五下午两点」）按语义判断：如果听起来是在说某段时间的开始，就当成时间段，结束时刻按上下文或明说的时长补出（没说明就按 60 分钟）；如果听起来是在说截止或提交的时间点，就填 deadline，start/end 为 null；拿不准时优先当成时间段。\n' +
+    '- 整句话可能是一整周或多天的安排，按天连续写（如「12月26日周六，8:00–12:00 …、14:00–17:00 …；12月27日周日，…」或「今天…，明天…」）。每个时间段继承它前面最近的日期（以及最近的上午 / 下午 / 晚上语境），直到出现新的日期；「今天 / 明天 / 后天 / 大后天 / 周X / 下周X / 12月X日」都是日期，一律按当前时间 now 换算成具体日期（今天 = now 当天，明天 = now + 1 天，后天 = now + 2 天……），deadline 必须输出换算后的 YYYY-MM-DD，绝不能原样输出「今天」「明天」；\n' +
+    '- 时间段可以用「到、至、-、–、—、~」连接（如 19:30–23:00、8:00–12:00、7:00–8:40），按 24 小时制解析；一天有几个时间段就输出几条任务、有几天就按天分别输出，一条都不能少，也不要把不同时间段合并；时间段之外的内容（如「Linux第3–5章」「Java选择题50道和判断题50道记忆第一遍」）原样保留为该时间段的 title。\n' +
+    '\n' +
+    '每条任务的字段要求：\n' +
+    '- title：2–40 字（尽量 6–20 字），就是「内容」——用户要做的事情本身；同一时间段有多件事时用「、」连接并精炼到 40 字内，不要丢掉主要动作；必须去掉口语填充词（大概、左右、然后、还有等）、时间词（今天/明天/下午/三点/2-4点/半小时/1.5小时…）与标点；\n' +
+    '- subject：只能是 高等数学、大学英语、程序设计、专业课、通识课、考试冲刺、其他 之一；\n' +
+    '- kind：只能是 homework、review、preview、reading、project、exam 之一；\n' +
+    '- priority：只能是 high、medium、low 之一；出现“急/尽快/重要/今天就要”用 high；“不急/随便”用 low；\n' +
+    '- minutes：10–480 的整数，按 5 取整；有时间段时等于该时间段的长度（end − start）；没有时间段时按明说的时长，未说明按 60 估；\n' +
+    '- deadline：格式 YYYY-MM-DD HH:MM，就是「日期」加截止时刻，按当前时间 now 与用户话里的日期推算；有时间段时取该时间段的结束时刻；没有时间段时按截止词推算：只说到时刻就用该时刻，只说到日期用当天 22:00，没提到日期时今天 22:00 未到用今天 22:00，否则用明天 22:00；\n' +
+    '- start / end（格式 HH:MM）：有时间段时必须填（end > start）；没有时间段时填 null。\n' +
+    '\n' +
+    '只输出 JSON 对象，不要 Markdown 或解释：\n' +
+    '{"tasks":[{"title":"...","subject":"...","kind":"homework","priority":"medium","minutes":120,"deadline":"YYYY-MM-DD HH:MM","start":"HH:MM 或 null","end":"HH:MM 或 null"}]}';
+
+  var BREAKDOWN_SYSTEM_PROMPT = '你是「TickPlan」学习任务拆解助手。请把一条学习任务拆成 3–5 个按顺序执行的子任务，并严格输出 JSON。\n\n' +
+    '要求：\n' +
+    '- 每个子任务标题 4–30 字，以动词开头，具体可执行；子任务之间按执行顺序排列；\n' +
+    '- minutes 为 10–240 的整数；所有子任务 minutes 之和不超过该任务的总预计用时；\n' +
+    '- 不要编造任务里没有的信息；不要输出 Markdown、解释或额外字段。\n\n' +
+    '只输出 JSON 对象：{"subtasks":[{"title":"子任务标题","minutes":30}]}';
+  // 模板拆解比例（与桌面端 core.py 保持一致，按任务类型给出 3 个子任务）
+  var BREAKDOWN_RATIOS = {
+    homework: [['读懂题目与要求', 0.15], ['完成主体部分', 0.60], ['检查、订正并提交', 0.25]],
+    review: [['梳理知识点框架', 0.30], ['做例题与配套练习', 0.45], ['整理错题与疑点', 0.25]],
+    preview: [['通读教材并标出重点', 0.50], ['列出疑问清单', 0.30], ['试做课后基础题', 0.20]],
+    reading: [['通读并划出重点', 0.45], ['整理笔记与摘要', 0.35], ['回顾要点并写出问题', 0.20]],
+    project: [['拆分需求并收集资料', 0.25], ['完成主体实现', 0.50], ['测试、整理与提交', 0.25]],
+    exam: [['过一遍知识清单', 0.35], ['做一套模拟题', 0.45], ['复盘错题与易忘点', 0.20]]
+  };
+
+  // ------------------------------------------------------------------ 状态
+  var VERSION = '1.0.0';
+  var MAX_TEXT_TASKS = 40;
+  var state = {
+    page: 'home',
+    horizon: 7,
+    drafts: [],
+    breakdown: null,
+    bdForm: null,
+    showAddForm: false,
+    slotsOpen: false,
+    busy: '',
+    calYear: 0,
+    calMonth: 0,
+    calDay: '',
+    coursePreview: null,
+    courseBusy: '',
+    courseUrl: '',
+    courseText: '',
+    courseInputLabel: '',
+    timetableDraft: null,
+    courseTimetableOpen: false,
+    timetableErrors: [],
+    courseWeek: null,
+    taskForm: null,
+    conflictText: '',
+    planOpen: false
+  };
+  var view = null, toastHost = null, modalHost = null, pendingReqs = {}, reqSeq = 0;
+
+  // ------------------------------------------------------------------ 小工具
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function nowDT() { var d = new Date(); d.setSeconds(0, 0); return d; }
+  function fmtDT(d) {
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function parseDT(s) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(s == null ? '' : s));
+    if (!m) return null;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0, 0);
+  }
+  function dateKey(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+  function weekdayIndex(d) { return (d.getDay() + 6) % 7; }
+  function minuteOf(s) {
+    var m = /^\s*(\d{1,2}):(\d{2})\s*$/.exec(String(s == null ? '' : s));
+    if (!m) return null;
+    var h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
+    if (h === 24 && mi === 0) return 1440;
+    if (h < 0 || h > 23 || mi < 0 || mi > 59) return null;
+    return h * 60 + mi;
+  }
+  function clockText(mins) { mins = Math.max(0, Math.min(1440, Math.round(mins))); return pad(Math.floor(mins / 60)) + ':' + pad(mins % 60); }
+  function at(day, minute) { return new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0).getTime() + minute * 60000; }
+  function atDate(day, minute) { return new Date(at(day, minute)); }
+  function truncate(text, limit) {
+    var t = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    if (limit <= 0) return '';
+    if (t.length <= limit) return t;
+    return t.slice(0, limit - 1).replace(/[，。；、,.; ]+$/, '') + '…';
+  }
+  function fmtMin(minutes) {
+    var total = parseInt(minutes, 10) || 0;
+    if (total < 60) return total + ' 分钟';
+    var h = Math.floor(total / 60), m = total % 60;
+    return m ? h + ' 小时 ' + m + ' 分钟' : h + ' 小时';
+  }
+  function fmtDeadline(dl) {
+    if (!(dl instanceof Date) || isNaN(dl.getTime())) return '';
+    var prefix = dl.getTime() < new Date().getTime() ? '已过期 ' : '';
+    return prefix + (dl.getMonth() + 1) + '月' + dl.getDate() + '日 ' + pad(dl.getHours()) + ':' + pad(dl.getMinutes());
+  }
+  function taskTimeLabel(t, dl) {
+    var s = minuteOf(t && t.start), e = minuteOf(t && t.end);
+    if (s != null && e != null && e > s) return clockText(s) + '–' + clockText(e);
+    return dl ? pad(dl.getHours()) + ':' + pad(dl.getMinutes()) : '';
+  }
+  function dayLabel(dateStr) {
+    var p = String(dateStr || '').split('-');
+    if (p.length !== 3) return String(dateStr || '');
+    var d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+    var tag = dateKey(d) === dateKey(new Date()) ? ' · 今天' : '';
+    return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + WEEKDAYS[weekdayIndex(d)] + tag;
+  }
+  function humanize(ms) {
+    var mins = Math.floor(ms / 60000);
+    if (mins >= 1440) { var dd = Math.floor(mins / 1440), r = mins % 1440; return r < 60 ? dd + ' 天' : dd + ' 天 ' + Math.floor(r / 60) + ' 小时'; }
+    if (mins >= 60) { var h = Math.floor(mins / 60), m = mins % 60; return m === 0 ? h + ' 小时' : h + ' 小时 ' + m + ' 分钟'; }
+    return Math.max(1, mins) + ' 分钟';
+  }
+  function padId(id) { var n = parseInt(id, 10) || 0; return n < 10 ? '0' + n : '' + n; }
+  // 日时间轴固定 06:00–23:00（17 小时 = 1020 分钟）；月历圆环弧长按「当天任务总时长 ÷ 1020」、颜色按未完成任务的闲忙档位
+  var AXIS_START = 6 * 60, AXIS_END = 23 * 60, AXIS_SPAN = AXIS_END - AXIS_START;
+  var LOAD_LABELS = { free: '闲', medium: '适中', busy: '忙' };
+  // 当天任务总时长占 06:00–23:00 时间轴的百分数（圆环弧长）：非零至少 1%，向上取整，封顶 100%
+  function dayFillPct(minutes) {
+    var total = Math.max(0, parseInt(minutes, 10) || 0);
+    if (total <= 0) return 0;
+    return Math.min(100, Math.max(1, Math.ceil(total * 100 / AXIS_SPAN - 1e-9)));
+  }
+  function dayOccupancy(taskMinutes, courseMinutes) {
+    var task = Math.max(0, parseInt(taskMinutes, 10) || 0);
+    var course = Math.max(0, parseInt(courseMinutes, 10) || 0);
+    var total = task + course;
+    var totalPct = dayFillPct(total);
+    var coursePct = 0;
+    if (total > 0 && course > 0) coursePct = Math.min(totalPct, Math.round(totalPct * course / total));
+    return {
+      taskMinutes: task, courseMinutes: course, totalMinutes: total,
+      totalPct: totalPct, coursePct: coursePct,
+      busy: (total / 1020) > 0.5
+    };
+  }
+
+  function dayLoad(minutes) {
+    var total = Math.max(0, parseInt(minutes, 10) || 0);
+    if (total <= 0) return { level: 'free', pct: 0 };
+    var ratio = total / AXIS_SPAN;
+    return { level: ratio > 0.5 ? 'busy' : 'medium', pct: dayFillPct(total) };
+  }
+  function axisGeometry(s, e) {
+    if (s == null || e == null || e <= s) return null;
+    var a = s, b = e, dur = b - a;
+    if (b <= AXIS_START) { a = AXIS_START; b = AXIS_START + Math.min(Math.max(dur, 20), AXIS_SPAN); }
+    else if (a >= AXIS_END) { a = AXIS_END - Math.min(Math.max(dur, 20), AXIS_SPAN); b = AXIS_END; }
+    else { a = Math.max(a, AXIS_START); b = Math.min(b, AXIS_END); }
+    var top = (a - AXIS_START) / AXIS_SPAN * 100;
+    var height = Math.max(1, b - a) / AXIS_SPAN * 100;
+    if (top + height > 100) top = Math.max(0, 100 - height);
+    return { top: top, height: height };
+  }
+  // 时间轴自动拉长：默认 26px/小时（移动）；块挤在一起时按相邻块起点的最小间距放大每小时高度
+  var AXIS_BASE_HOUR_PX = 26, AXIS_MIN_BLOCK_GAP_PX = 22, AXIS_MAX_HOUR_PX = 150;
+  function axisHourPx(geos, baseHourPx, minGapPx, maxHourPx) {
+    var base = baseHourPx || AXIS_BASE_HOUR_PX, minGap = minGapPx || AXIS_MIN_BLOCK_GAP_PX, maxHour = maxHourPx || AXIS_MAX_HOUR_PX;
+    var need = 17 * base;
+    var tops = [];
+    (geos || []).forEach(function (g) {
+      if (g && g.top >= 0 && g.top < 100) {
+        var r = Math.round(g.top * 1000) / 1000;
+        if (tops.indexOf(r) < 0) tops.push(r);
+      }
+    });
+    tops.sort(function (a, b) { return a - b; });
+    for (var i = 1; i < tops.length; i++) {
+      var gap = tops[i] - tops[i - 1];
+      if (gap > 0) need = Math.max(need, minGap * 100 / gap);
+    }
+    var hour = Math.ceil((need / 17) * 2 - 1e-9) / 2;
+    hour = Math.max(base, Math.min(maxHour, hour));
+    return hour === Math.floor(hour) ? Math.floor(hour) : hour;
+  }
+
+  // ------------------------------------------------------------------ 存储
+  function readStore(key, fallback) {
+    try { var raw = localStorage.getItem(key); return raw === null ? fallback : JSON.parse(raw); } catch (e) { return fallback; }
+  }
+  function writeStore(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  }
+  function getSettings() {
+    var s = readStore(KEYS.settings, null) || {};
+    return {
+      deepseekKey: String(s.deepseekKey || ''),
+      base: String(s.base || 'https://api.deepseek.com').replace(/\/+$/, ''),
+      model: String(s.model || 'deepseek-chat'),
+      timeoutMs: Math.max(8000, Math.min(60000, Number(s.timeoutMs) || 25000))
+    };
+  }
+  function saveSettings(s) { writeStore(KEYS.settings, s); }
+  function loadTasks() { return readStore(KEYS.tasks, []); }
+  function saveTasks(list) { writeStore(KEYS.tasks, list); }
+  function loadSlots() { return readStore(KEYS.slots, []); }
+  function saveSlots(list) { writeStore(KEYS.slots, list); }
+  function loadPlan() { return readStore(KEYS.plan, null); }
+  function savePlanObj(plan) { if (plan) writeStore(KEYS.plan, plan); else { try { localStorage.removeItem(KEYS.plan); } catch (e) {} } }
+  function deepseekEnabled() { var s = getSettings(); return !!(s.deepseekKey && s.base && s.model); }
+
+  // ------------------------------------------------------------------ 旧版演示数据迁移（一次性）
+  // 旧自动灌入的 16 条任务与 11 个时段；同包名升级时 localStorage 会保留这些数据，
+  // 正式版首次运行自动移除它们，但保留用户自己添加的任务、时段与计划。
+  var OLD_DEMO_TITLES = [
+    '背 50 个四级核心词', '高数第三章习题（3.1–3.4）', '英语作文 My Campus Life',
+    '操作系统作业：进程调度', '预习数据结构：树与二叉树', '英语听力精听一篇',
+    '程序设计实验报告：排序算法', '预习概率论第二章', '读《人类简史》第 3 章并做笔记',
+    '高数期中复习：极限与连续', '数据结构课程设计：链表通讯录', '整理线代错题本',
+    '近代史纲要知识清单', '整理一周课堂笔记', '线代第二章课后题', '英语阅读两篇'
+  ];
+  var OLD_DEMO_SLOTS = [
+    '0|19:00|21:30', '1|14:00|16:00', '1|19:00|21:30', '2|19:00|21:30',
+    '3|14:00|16:00', '3|19:00|21:30', '4|19:00|21:00', '5|09:30|11:30',
+    '5|14:30|17:00', '6|15:00|17:30', '6|19:00|21:00'
+  ];
+  var MIGRATION_FLAG = 'shixi_demo_cleanup_v1';
+
+  function migrateLegacyDemo() {
+    try { if (localStorage.getItem(MIGRATION_FLAG)) return; } catch (e) { return; }
+
+    var tasks = loadTasks(), slots = loadSlots();
+    var removedIds = {};
+    var keptTasks = tasks.filter(function (task) {
+      if (OLD_DEMO_TITLES.indexOf(String(task.title || '').trim()) >= 0) {
+        removedIds[String(task.id)] = 1;
+        return false;
+      }
+      return true;
+    });
+    var keptSlots = slots.filter(function (slot) {
+      var key = String(slot.weekday) + '|' + slot.start + '|' + slot.end;
+      return OLD_DEMO_SLOTS.indexOf(key) < 0;
+    });
+
+    if (keptTasks.length !== tasks.length || keptSlots.length !== slots.length) {
+      saveTasks(keptTasks);
+      saveSlots(keptSlots);
+      var plan = loadPlan();
+      if (plan) {
+        plan.blocks = (plan.blocks || []).filter(function (b) { return !removedIds[String(b.taskId)]; });
+        plan.warnings = (plan.warnings || []).filter(function (w) {
+          var text = String(w);
+          return !OLD_DEMO_TITLES.some(function (title) { return text.indexOf(title) >= 0; });
+        });
+        savePlanObj(plan);
+      }
+    }
+    try { localStorage.setItem(MIGRATION_FLAG, '1'); } catch (e) {}
+  }
+
+
+  // ------------------------------------------------------------------ 紧急度与规则排程（离线降级）
+  function urgency(task, now) {
+    var dl = parseDT(task.deadline) || new Date(now.getTime() + HORIZON_DAYS * 86400000);
+    var hours = (dl.getTime() - now.getTime()) / 3600000;
+    hours = Math.max(-168, Math.min(720, hours));
+    var weight = PRIORITY_WEIGHT[task.priority] || 1.5;
+    return weight * 24 - hours;
+  }
+
+  function buildRulePlan(tasks, slots, now, horizonDays, studyMin, restMin, courses, semesterStart) {
+    var rhythm = normalizeRhythm(studyMin, restMin);
+    var maxBlock = rhythm.study, breakMin = rhythm.rest;
+    horizonDays = Math.max(1, parseInt(horizonDays, 10) || HORIZON_DAYS);
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var endDay = addDays(today, horizonDays - 1);
+    var busyMap = courseBusyByDate(courses, semesterStart, today, endDay);
+    var work = [];
+    (tasks || []).forEach(function (t) {
+      if (t.status === 'done') return;
+      var dl = parseDT(t.deadline) || new Date(now.getTime() + HORIZON_DAYS * 86400000);
+      // 时间段任务含休息且要避开课程：按该任务截止日扣除课程占用后的空闲时间计算学习总时长
+      var total = taskStudyTarget(t, maxBlock, breakMin, busyForDate(busyMap, dl, courses, semesterStart));
+      if (total <= 0) return;
+      var pfx = minuteOf(t.start) != null && minuteOf(t.end) != null && minuteOf(t.end) > minuteOf(t.start);
+      work.push({ task: t, total: total, remaining: total, scheduled: 0, deadline: dl, urgency: urgency(t, now), parts: 0, prefixed: pfx });
+    });
+    work.sort(function (a, b) {
+      return (b.urgency - a.urgency) || (a.deadline.getTime() - b.deadline.getTime()) || ((a.task.id || 0) - (b.task.id || 0));
+    });
+
+    var byWeekday = {};
+    (slots || []).forEach(function (s) {
+      var wd = parseInt(s.weekday, 10);
+      var st = minuteOf(s.start), en = minuteOf(s.end);
+      if (!(wd >= 0 && wd <= 6) || st === null || en === null || en - st < 20) return;
+      (byWeekday[wd] = byWeekday[wd] || []).push([st, en]);
+    });
+    Object.keys(byWeekday).forEach(function (k) { byWeekday[k].sort(function (a, b) { return a[0] - b[0]; }); });
+
+    var blocks = [], warnings = [];
+    var todayMinute = now.getHours() * 60 + now.getMinutes();
+    var todayKey = dateKey(today);
+    var day = new Date(today.getTime());
+    while (day.getTime() <= endDay.getTime() && work.some(function (w) { return w.remaining > 0; })) {
+      var dayKey = dateKey(day);
+      var busyToday = busyForDate(busyMap, day, courses, semesterStart);
+      // 用户给任务说了具体时间段（如“下午 3 点到 5 点”）：先在它的时间段里排，并避开当天课程
+      work.forEach(function (w) {
+        if (w.remaining <= 0 || !w.task.start || !w.task.end) return;
+        var dlDay = dateKey(w.deadline);
+        if (dlDay !== dayKey) return;
+        var ps = minuteOf(w.task.start), pe = minuteOf(w.task.end);
+        if (ps == null || pe == null || pe <= ps) return;
+        subtractBusyIntervals(ps, pe, busyToday).forEach(function (seg) {
+          var segEnd = seg[1];
+          var cursor2 = seg[0];
+          if (dayKey === todayKey) cursor2 = Math.max(cursor2, Math.ceil(todayMinute / 5) * 5);
+          while (cursor2 + MIN_BLOCK <= segEnd && w.remaining > 0) {
+            var room2 = Math.min(maxBlock, w.remaining, segEnd - cursor2);
+            if (room2 < MIN_BLOCK) break;
+            if (room2 >= 15) room2 = Math.floor(room2 / 5) * 5;
+            w.parts += 1;
+            blocks.push({
+              taskId: w.task.id, title: w.task.title, subject: w.task.subject, kind: w.task.kind || 'homework',
+              priority: w.task.priority || 'medium', date: dayKey, start: clockText(cursor2), end: clockText(cursor2 + room2),
+              minutes: room2, reason: '按你指定的时间段 ' + clockText(ps) + '–' + clockText(pe)
+            });
+            w.remaining -= room2; w.scheduled += room2; cursor2 += room2;
+            if (cursor2 + breakMin + MIN_BLOCK <= segEnd) cursor2 += breakMin;
+            else if (w.remaining > 0) break;
+          }
+        });
+      });
+      var ranges = byWeekday[weekdayIndex(day)] || [];
+      for (var ri = 0; ri < ranges.length; ri++) {
+        var slotStart = ranges[ri][0], slotEnd = ranges[ri][1];
+        subtractBusyIntervals(slotStart, slotEnd, busyToday).forEach(function (seg) {
+          var segEnd = seg[1];
+          var cursor = seg[0];
+          if (dateKey(day) === todayKey) cursor = Math.max(cursor, Math.ceil(todayMinute / 5) * 5);
+          while (cursor + MIN_BLOCK <= segEnd) {
+            var nowMs = at(day, cursor);
+            var chosen = null;
+            for (var wi = 0; wi < work.length; wi++) {
+              var w = work[wi];
+              if (w.remaining <= 0 || w.prefixed) continue;
+              var room = Math.min(segEnd - cursor, maxBlock, w.remaining);
+              var dlRoom = Math.floor((w.deadline.getTime() - nowMs) / 60000);
+              room = Math.min(room, dlRoom);
+              if (room >= MIN_BLOCK) { chosen = { w: w, room: room }; break; }
+            }
+            if (!chosen) break;
+            var cw = chosen.w, croom = chosen.room;
+            if (croom >= 15) croom = Math.floor(croom / 5) * 5;
+            cw.parts += 1;
+            var bits = ['截止还有 ' + humanize(cw.deadline.getTime() - nowMs), (PRIORITY_LABELS[cw.task.priority] || '中') + '优先级'];
+            if (cw.total > maxBlock) bits.push('第 ' + cw.parts + ' 段');
+            blocks.push({
+              taskId: cw.task.id, title: cw.task.title, subject: cw.task.subject, kind: cw.task.kind || 'homework',
+              priority: cw.task.priority || 'medium', date: dateKey(day), start: clockText(cursor), end: clockText(cursor + croom),
+              minutes: croom, reason: bits.join('；')
+            });
+            cw.remaining -= croom;
+            cw.scheduled += croom;
+            cursor += croom;
+            if (cursor + breakMin + MIN_BLOCK <= segEnd) cursor += breakMin;
+            else if (cw.remaining > 0) break;
+          }
+        });
+      }
+      day = addDays(day, 1);
+    }
+
+    var endBoundary = at(endDay, 1440);
+    work.forEach(function (w) {
+      if (w.remaining <= 0) return;
+      var title = w.task.title || '';
+      if (w.deadline.getTime() <= now.getTime()) {
+        warnings.push('「' + title + '」已过截止时间，未排入计划；请先处理或调整截止时间。');
+      } else if (w.deadline.getTime() <= endBoundary) {
+        warnings.push('「' + title + '」在截止前还有 ' + w.remaining + ' 分钟排不进去，可增加可支配时段或降低预计用时。');
+      } else {
+        warnings.push('「' + title + '」还有 ' + w.remaining + ' 分钟超出本周期（' + horizonDays + ' 天）范围，未排入。');
+      }
+    });
+    if (!blocks.length && !warnings.length) {
+      warnings.push(Object.keys(byWeekday).length ? '当前没有需要排程的未完成任务。' : '还没有可支配时段：先在下方添加每周可用的学习时间，再生成计划。');
+    }
+    blocks.sort(function (a, b) { return a.date === b.date ? (a.start < b.start ? -1 : 1) : (a.date < b.date ? -1 : 1); });
+    var scheduledMinutes = blocks.reduce(function (n, b) { return n + b.minutes; }, 0);
+    return {
+      mode: 'rule', horizonDays: horizonDays, blocks: blocks, warnings: warnings, summary: '',
+      scheduledMinutes: scheduledMinutes,
+      scheduledTasks: work.filter(function (w) { return w.scheduled > 0 && w.remaining <= 0; }).length,
+      pendingTasks: work.filter(function (w) { return w.remaining > 0; }).length,
+      studyMinutes: maxBlock, restMinutes: breakMin
+    };
+  }
+
+  // ------------------------------------------------------------------ 规则口语解析（离线降级）
+  var CN_DIGITS = { '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+  function cnToInt(token) {
+    var t = String(token == null ? '' : token).trim();
+    if (!t) return null;
+    if (/^\d+$/.test(t)) return parseInt(t, 10);
+    if (CN_DIGITS.hasOwnProperty(t)) return CN_DIGITS[t];
+    if (t === '十') return 10;
+    if (t.length === 2) {
+      if (t.charAt(0) === '十' && CN_DIGITS.hasOwnProperty(t.charAt(1))) return 10 + CN_DIGITS[t.charAt(1)];
+      if (t.charAt(1) === '十' && CN_DIGITS.hasOwnProperty(t.charAt(0))) return CN_DIGITS[t.charAt(0)] * 10;
+    }
+    if (t.length === 3 && t.charAt(1) === '十' && CN_DIGITS.hasOwnProperty(t.charAt(0)) && CN_DIGITS.hasOwnProperty(t.charAt(2))) {
+      return CN_DIGITS[t.charAt(0)] * 10 + CN_DIGITS[t.charAt(2)];
+    }
+    return null;
+  }
+  var PERIOD_DEFAULT = { '上午': 540, '早上': 540, '早晨': 540, '中午': 720, '下午': 900, '傍晚': 1080, '晚上': 1200, '夜里': 1260, '晚': 1200 };
+  function ruleDeadline(text, now) {
+    var day = null;
+    var m = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(text);
+    if (m) {
+      var mm = parseInt(m[1], 10), dd = parseInt(m[2], 10);
+      var cand = new Date(now.getFullYear(), mm - 1, dd);
+      if (cand.getMonth() === mm - 1 && cand.getDate() === dd) {
+        var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        if (cand.getTime() < today0.getTime() - 86400000) cand = new Date(now.getFullYear() + 1, mm - 1, dd);
+        day = cand;
+      }
+    }
+    if (!day) {
+      var words = [['大后天', 3], ['后天', 2], ['明晚', 1], ['明早', 1], ['明天', 1], ['明日', 1], ['今天', 0], ['今日', 0], ['今晚', 0], ['今早', 0]];
+      for (var i = 0; i < words.length; i++) {
+        if (text.indexOf(words[i][0]) >= 0) { day = addDays(now, words[i][1]); break; }
+      }
+    }
+    if (!day) {
+      var wk = /(下+)?(?:周|星期|礼拜)([一二三四五六日天])/.exec(text);
+      if (wk) {
+        var target = wk[2] === '天' ? 6 : '一二三四五六日'.indexOf(wk[2]);
+        var ahead = (target - weekdayIndex(now) + 7) % 7;
+        if (wk[1]) ahead += 7;
+        day = addDays(now, ahead);
+      }
+    }
+    if (!day) {
+      var ad = /(\d+)\s*天后/.exec(text);
+      if (ad) day = addDays(now, parseInt(ad[1], 10));
+    }
+    var period = '';
+    var pm = /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/.exec(text);
+    if (pm) period = pm[1];
+    var clock = null;
+    var cm = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时:：]\s*(半|\d{1,2}|[一二三四五六七八九十]{1,2})?/.exec(text);
+    if (cm) {
+      var hour = cnToInt(cm[1]) || 0, minute = 0, tail = cm[2];
+      if (tail === '半') minute = 30; else if (tail) minute = cnToInt(tail) || 0;
+      if (period === '下午' || period === '傍晚' || period === '晚上' || period === '夜里' || period === '晚') { if (hour < 12) hour += 12; }
+      else if (period === '中午' && hour < 11) hour += 12;
+      else if (period === '上午' && hour === 12) hour = 0;
+      if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) clock = hour * 60 + minute;
+    }
+    if (clock === null) clock = PERIOD_DEFAULT.hasOwnProperty(period) ? PERIOD_DEFAULT[period] : 22 * 60;
+    if (!day) {
+      day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      if (clock <= now.getHours() * 60 + now.getMinutes()) day = addDays(day, 1);
+    }
+    return atDate(day, clock);
+  }
+  function ruleDayOf(text, now) {
+    var m = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(text);
+    if (m) {
+      var mm = parseInt(m[1], 10), dd = parseInt(m[2], 10);
+      var cand = new Date(now.getFullYear(), mm - 1, dd);
+      if (cand.getMonth() === mm - 1 && cand.getDate() === dd) {
+        var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        if (cand.getTime() < today0.getTime() - 86400000) cand = new Date(now.getFullYear() + 1, mm - 1, dd);
+        return cand;
+      }
+    }
+    var words = [['大后天', 3], ['后天', 2], ['明晚', 1], ['明早', 1], ['明天', 1], ['明日', 1], ['今天', 0], ['今日', 0], ['今晚', 0], ['今早', 0]];
+    for (var i = 0; i < words.length; i++) { if (text.indexOf(words[i][0]) >= 0) return addDays(now, words[i][1]); }
+    var wk = /(下+)?(?:周|星期|礼拜)([一二三四五六日天])/.exec(text);
+    if (wk) {
+      var target = wk[2] === '天' ? 6 : '一二三四五六日'.indexOf(wk[2]);
+      var ahead = (target - weekdayIndex(now) + 7) % 7;
+      if (wk[1]) ahead += 7;
+      return addDays(now, ahead);
+    }
+    var ad = /(\d+)\s*天后/.exec(text);
+    if (ad) return addDays(now, parseInt(ad[1], 10));
+    return null;
+  }
+  function rangeFix(s, e, period, isClock) {
+    function adj(v) {
+      var hour = Math.floor(v / 60), minute = v % 60, ctx = period;
+      // 「3-5点」这类不带午别的口语才猜下午；带冒号的 24 小时时刻（6:30–7:10、8:00–12:00）按原样解析
+      if (!ctx && !isClock && hour >= 1 && hour <= 6) ctx = '下午';
+      if ((ctx === '下午' || ctx === '傍晚' || ctx === '晚上' || ctx === '夜里' || ctx === '晚') && hour < 12) return (hour + 12) * 60 + minute;
+      if (ctx === '中午' && hour < 11) return (hour + 12) * 60 + minute;
+      if (ctx === '上午' && hour === 12) return minute;
+      return v;
+    }
+    var s2 = adj(s), e2 = adj(e);
+    // 「上午 10 点到 12 点」的 12 点指正午 12:00
+    if (period === '上午' && Math.floor(e / 60) === 12 && e2 <= s2) e2 = 12 * 60 + (e % 60);
+    if (!(s2 >= 0 && s2 < e2 && e2 <= 1440)) return null;
+    return [s2, e2];
+  }
+  var EXPLICIT_DURATION_RE = /半小时|个半\s*小时|(?:\d+(?:\.\d+)?|两|二|三|四|五|六|七|八|九|十|十一|十二)\s*个?\s*半?\s*小时|\d+\s*分钟/;
+  // 是否明说了时长（“3小时”“半小时”“40分钟”）；有则返回分钟数，没有返回 null
+  function explicitDuration(text) {
+    var src = String(text == null ? '' : text);
+    if (!EXPLICIT_DURATION_RE.test(src)) return null;
+    var norm = src.replace(/一个半小时|一个半钟头/g, '1.5小时').replace(/个半小时/g, '.5小时');
+    if (norm.indexOf('半小时') >= 0) return 30;
+    var m = /(\d+(?:\.\d+)?)\s*个?\s*小时/.exec(norm);
+    if (m) return Math.round(parseFloat(m[1]) * 60);
+    var cm = /(一|二|两|三|四|五|六|七|八|九|十|十一|十二)\s*个?\s*(半)?\s*小时/.exec(norm);
+    if (cm) return (cnToInt(cm[1]) || 1) * 60 + (cm[2] ? 30 : 0);
+    m = /(\d+)\s*分钟/.exec(norm);
+    if (m) return parseInt(m[1], 10);
+    return 60;
+  }
+  // 解析口语里的时间段：3点到5点 / 3点-5点 / 15:00-17:00 / 3-5点 / 下午三点开始 / 周五下午2点
+  function extractTimeRange(text, now) {
+    var source = String(text == null ? '' : text).replace(/～|~|~|—|–/g, '到');
+    var woQian = source.replace(/(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:之)?前/g, '');
+    var pm = /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/.exec(woQian);
+    var period = pm ? pm[1] : '';
+    var dur = explicitDuration(source);
+    var m = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:到|至|~|－|—|-)\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?/.exec(woQian);
+    if (m) {
+      var s = (cnToInt(m[1]) || 0) * 60 + (m[2] ? 30 : 0);
+      var e = (cnToInt(m[3]) || 0) * 60 + (m[4] ? 30 : 0);
+      return rangeFix(s, e, period);
+    }
+    m = /(\d{1,2})\s*(?:点\s*)?(?::\s*(\d{2}))?\s*(?:到|至|-|~)\s*(\d{1,2})\s*:\s*(\d{2})/.exec(woQian);
+    if (m) {
+      var s2 = parseInt(m[1], 10) * 60 + (m[2] ? parseInt(m[2], 10) : 0);
+      var e2 = parseInt(m[3], 10) * 60 + parseInt(m[4], 10);
+      var fx = rangeFix(s2, e2, period, true);
+      if (fx) return fx;
+    }
+    m = /(\d{1,2})\s*(?:点)?\s*(?:到|至|-|~)\s*(\d{1,2})\s*点/.exec(woQian);
+    if (m) {
+      var fx2 = rangeFix(parseInt(m[1], 10) * 60, parseInt(m[2], 10) * 60, period);
+      if (fx2) return fx2;
+    }
+    m = /(\d{1,2})\s*[点时:]?\s*(半)?\s*(?:到|至|~|－|—|-)\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时:]?\s*(半)?/.exec(woQian);
+    if (m && /到|至|-|~/.test(m[0])) {
+      var fx3 = rangeFix((parseInt(m[1], 10) || 0) * 60 + (m[2] ? 30 : 0), (cnToInt(m[3]) || 0) * 60 + (m[4] ? 30 : 0), period);
+      if (fx3) return fx3;
+    }
+    // 只有开始：3 点开始 / 下午3点开始复习2小时（明说时长时以时长为段长，未说按 60 分钟估）
+    m = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:开始|起|之后|以后|后)/.exec(woQian);
+    if (m) {
+      var s4 = (cnToInt(m[1]) || 0) * 60 + (m[2] ? 30 : 0);
+      if ((period === '下午' || period === '傍晚' || period === '晚上' || period === '夜里' || period === '晚') && s4 < 720) s4 += 12 * 60;
+      var e4 = s4 + (dur == null ? 60 : dur);
+      if (s4 >= 0 && s4 < e4 && e4 <= 1440) return [s4, e4];
+    }
+    // 只有时段：上午 / 下午 / 晚上 + 单个钟点（“周五下午2点开组会” = 14:00 起 60 分钟）；
+    // 但若同时明说了时长（“上午10点……需要3小时”），这个钟点是截止时刻而不是时间段
+    if (period && dur == null) {
+      var one = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时:：]\s*(半|\d{1,2}|[一二三四五六七八九十]{1,2})?/.exec(woQian);
+      if (one) {
+        var hour = cnToInt(one[1]) || 0;
+        var minute = one[2] === '半' ? 30 : (one[2] ? (cnToInt(one[2]) || 0) : 0);
+        var s3 = hour * 60 + minute;
+        if ((period === '下午' || period === '傍晚' || period === '晚上' || period === '夜里' || period === '晚') && hour < 12) s3 += 12 * 60;
+        else if (period === '中午' && hour < 11) s3 += 12 * 60;
+        if (s3 >= 0 && s3 < 1440) return [s3, Math.min(1440, s3 + 60)];
+      }
+    }
+    return null;
+  }
+  var SUBJECT_KEYWORDS = [
+    ['高等数学', ['高数', '数学', '微积分', '线性代数', '线代', '概率论', '概率', '高代']],
+    ['大学英语', ['英语', '四级', '六级', '雅思', '托福', '单词', '听力', '口语']],
+    ['程序设计', ['编程', '代码', 'python', 'java', 'c语言', 'c++', '算法', '数据结构', '程序', '前端', '网页']],
+    ['考试冲刺', ['考试', '期末', '期中', '考研', '模拟考', '测验']],
+    ['专业课', ['专业', '操作系统', '计算机网络', '数据库', '组成原理', '编译原理', '电路', '力学']],
+    ['通识课', ['通识', '思政', '近代史', '历史', '哲学', '选修', '马原', '毛概']]
+  ];
+  var KIND_KEYWORDS = [
+    ['exam', ['考试', '期末', '期中', '测验', '模拟考']],
+    ['project', ['项目', '大作业', '课程设计', '课设', '开题', '结题']],
+    ['review', ['复习', '背', '刷题', '整理', '错题', '巩固']],
+    ['preview', ['预习', '提前看']],
+    ['reading', ['阅读', '读完', '看书', '文献']],
+    ['homework', ['作业', '习题', '练习', '报告', '实验', '论文', '作文', '题']]
+  ];
+  var TITLE_NOISE_RE = /(大概|大约|左右|之前|前|截止|为止|需要|要交|要|得|必须|一定|务必|记得|别忘了|最好|得把|要记得|顺带|顺便|然后|接着|另外|还有|以及|很急|急|尽快|马上|重要)/g;
+  var TITLE_FILLER_RE = /^(我|我要|我得|我想|我得要|我要把|把|将|去|来|再去|先|先要|今天|明天|后天|今晚|今早|明早|明晚|然后|接着|另外|还有|以及|这个|那个|一下)$/;
+  function cleanTitle(raw) {
+    var text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+    text = text.replace(/考前/g, '\u0001').replace(/要点/g, '\u0002');
+    [/(今天|今日|明天|明日|后天|大后天|今晚|今早|明早|明晚)/g,
+      /(下+)?(?:周|星期|礼拜)[一二三四五六日天]/g,
+      /\d{1,2}\s*月\s*\d{1,2}\s*[日号]?/g,
+      /\d+\s*天后/g,
+      /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/g,
+      /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:到|至|~|～|－|—|–|-)\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?/g,
+      /\d{1,2}\s*(?:点\s*)?(?::\s*\d{2})?\s*(?:到|至|~|～|－|—|–|-)\s*\d{1,2}\s*[:：]\s*\d{2}/g,
+      /\d{1,2}\s*(?:点)?\s*(?:到|至|~|～|－|—|–|-)\s*\d{1,2}\s*点/g,
+      /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:开始|起|之后|以后|后)/g,
+      /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时:：]\s*(半|\d{1,2}|[一二三四五六七八九十]{1,2})?/g,
+      /(两|二|三|四|五|六|七|八|九|十|十一|十二)\s*个?\s*半?\s*小时(半)?/g,
+      /(\d+(?:\.\d+)?\s*(?:个)?\s*小时半?|\d+\s*分钟|半小时|一个半小时|一个半钟头)/g
+    ].forEach(function (re) { text = text.replace(re, ' '); });
+    text = text.replace(TITLE_NOISE_RE, ' ');
+    text = text.replace(/^(周末|月末|月底|月中|年初|年底|学期末|放学|上课|下课|开学|早八|晚自习)\s*/, '');
+    text = text.replace(/[，。；、,.;：:！!？?\s]+/g, ' ').trim();
+    var tokens = text.split(' ').filter(function (tok) { return tok && !TITLE_FILLER_RE.test(tok); });
+    var out = tokens.join(' ').trim().replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '').replace(/\u0001/g, '考前').replace(/\u0002/g, '要点').replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '');
+    if (out.length < 2) out = '学习任务';
+    if (out.length > 40) out = out.slice(0, 39) + '…';
+    return out;
+  }
+  function ruleParseTaskText(text, now) {
+    var source = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    var lowered = source.toLowerCase();
+    var minutes = 60;
+    var norm = source.replace(/一个半小时/g, '1.5小时').replace(/一个半钟头/g, '1.5小时').replace(/个半小时/g, '.5小时');
+    if (source.indexOf('半小时') >= 0 && norm.indexOf('1.5小时') < 0 && source.indexOf('个半小时') < 0) {
+      minutes = 30;
+    } else {
+      var mNumHalf = /(\d+)\s*个?\s*半\s*小时/.exec(norm);
+      var mDec = /(\d+\.5)\s*个?\s*小时/.exec(norm);
+      var mCnH = /(两|二|三|四|五|六|七|八|九|十|十一|十二)\s*个?\s*(半\s*)?小时(半)?/.exec(norm);
+      var mHour = /(\d+(?:\.\d+)?)\s*个?\s*小时/.exec(norm);
+      var mMin = /(\d+)\s*分钟/.exec(norm);
+      if (mNumHalf) minutes = parseInt(mNumHalf[1], 10) * 60 + 30;
+      else if (mDec) minutes = Math.round(parseFloat(mDec[1]) * 60);
+      else if (mCnH) minutes = (cnToInt(mCnH[1]) || 0) * 60 + ((mCnH[2] || mCnH[3]) ? 30 : 0);
+      else if (mHour) minutes = Math.round(parseFloat(mHour[1]) * 60);
+      else if (mMin) minutes = parseInt(mMin[1], 10);
+    }
+    minutes = Math.max(10, Math.min(480, Math.round(minutes / 5) * 5));
+
+    var range = extractTimeRange(source, now);
+    var deadline = ruleDeadline(source, now);
+    if (range) {
+      // 以时间段为单位：任务时长恒等于时间段长度；未写“X 点前”这类截止时，截止取时间段结束时刻
+      var day0 = ruleDayOf(source, now);
+      if (!day0) {
+        day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        if (range[1] <= now.getHours() * 60 + now.getMinutes()) day0 = addDays(day0, 1);
+      }
+      var hasBefore = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:之)?前/.test(source) || /\d{1,2}:\d{2}\s*前/.test(source);
+      if (!hasBefore) deadline = atDate(day0, range[1]);
+      minutes = Math.max(10, Math.min(480, Math.round((range[1] - range[0]) / 5) * 5));
+    }
+
+    var subject = '其他', i;
+    for (i = 0; i < SUBJECT_KEYWORDS.length; i++) {
+      var sw = SUBJECT_KEYWORDS[i][1], hit = false;
+      for (var k = 0; k < sw.length; k++) { if (lowered.indexOf(sw[k]) >= 0) { hit = true; break; } }
+      if (hit) { subject = SUBJECT_KEYWORDS[i][0]; break; }
+    }
+    var kind = '';
+    for (i = 0; i < KIND_KEYWORDS.length; i++) {
+      var kw = KIND_KEYWORDS[i][1], hit2 = false;
+      for (var k2 = 0; k2 < kw.length; k2++) { if (lowered.indexOf(kw[k2]) >= 0) { hit2 = true; break; } }
+      if (hit2) { kind = KIND_KEYWORDS[i][0]; break; }
+    }
+    if (!kind) kind = subject === '考试冲刺' ? 'review' : 'homework';
+
+    var priority = 'medium';
+    if (/急|尽快|马上|重要/.test(source)) priority = 'high';
+    else if (/不急|有空|随便|慢慢/.test(source)) priority = 'low';
+
+    var title = cleanTitle(source);
+
+    var result = { title: title, subject: subject, kind: kind, priority: priority, minutes: minutes, deadline: fmtDT(deadline) };
+    if (range) { result.start = clockText(range[0]); result.end = clockText(range[1]); }
+    return result;
+  }
+
+  var RANGE_TOKEN = /(?:上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)?\s*(?:(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*半?\s*(?:到|至|~|～|－|—|–|-)\s*(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*半?|\d{1,2}\s*(?:点\s*)?(?::\s*\d{2})?\s*(?:到|至|~|～|－|—|–|-)\s*\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*(?:点)?\s*(?:到|至|~|～|－|—|–|-)\s*\d{1,2}\s*点|(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*半?\s*(?:开始|起|之后|以后|后))/g;
+  var DAY_WORD_RE = /(今天|今日|明天|明日|后天|大后天|今晚|今早|明早|明晚|下+周|这周|本周|周末|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|\d{1,2}\s*月\s*\d{1,2}\s*[日号]?|\d+\s*天后)/;
+  var PERIOD_WORD_RE = /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/;
+  var BEFORE_DEADLINE_RE = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:之)?前|\d{1,2}:\d{2}\s*前/;
+  // 纯日期小标题（「12月26日周六」「明天」「今天下午」）：只说明日期，属于它后面的时间段
+  var DAY_HEADER_RE = /^(今天|今日|明天|明日|后天|大后天|今晚|今早|明早|明晚|(下+)?(?:周|星期|礼拜)[一二三四五六日天]|\d{1,2}\s*月\s*\d{1,2}\s*[日号]?)(\s*(?:周|星期|礼拜)[一二三四五六日天])?\s*(上午|早上|早晨|中午|下午|傍晚|晚上|夜里)?$/;
+
+  // 一个标点从句里出现多个时间段（“2-4点写高数 4-6点写英语”）时，在后续时间段前切开
+  function splitInlinePeriods(clause) {
+    var idx = [], m;
+    RANGE_TOKEN.lastIndex = 0;
+    while ((m = RANGE_TOKEN.exec(clause)) !== null) {
+      idx.push(m.index);
+      if (m.index === RANGE_TOKEN.lastIndex) RANGE_TOKEN.lastIndex++;
+    }
+    if (idx.length < 2) return [clause];
+    var pieces = [];
+    for (var i = 1; i < idx.length; i++) {
+      var piece = clause.slice(i === 1 ? 0 : idx[i - 1], idx[i]).replace(/^[，,、\s]+|[，,、\s]+$/g, '');
+      if (piece) pieces.push(piece);
+    }
+    var tail = clause.slice(idx[idx.length - 1]).replace(/^[，,、\s]+|[，,、\s]+$/g, '');
+    if (tail) pieces.push(tail);
+    return pieces.length ? pieces : [clause];
+  }
+
+  // 按「时间段」把一句话切成任务片段：每个明确时间段各成一条；无时间段的从句并入相邻时间段；
+  // 整句没有任何时间段时，整句作为唯一一条。
+  function splitTaskSegments(text) {
+    var source = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    var clauses = [];
+    source.split(/[；;。\n]+/).forEach(function (chunk) {
+      chunk.split(/[，,]+/).forEach(function (clause) {
+        clause = clause.trim();
+        if (clause) splitInlinePeriods(clause).forEach(function (p) { if (p) clauses.push(p); });
+      });
+    });
+    if (!clauses.length) return [];
+    var probe = new Date();
+    function hasPeriod(str) { return extractTimeRange(str, probe) !== null; }
+    var groups = [], current = [];
+    clauses.forEach(function (clause) {
+      if (hasPeriod(clause)) {
+        if (current.some(hasPeriod)) { groups.push(current); current = [clause]; }
+        else current.push(clause);
+      } else if (DAY_HEADER_RE.test(clause)) {
+        // 纯日期小标题属于它后面那一天：先收尾上一天
+        if (current.some(hasPeriod)) { groups.push(current); current = [clause]; }
+        else current.push(clause);
+      } else {
+        current.push(clause);
+      }
+    });
+    if (current.length) groups.push(current);
+    if (!groups.some(function (g) { return g.some(hasPeriod); })) return [source];
+    return groups.map(function (g) { return g.join('，'); });
+  }
+
+  function ruleParseTasksText(text, now) {
+    var source = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    var drafts = [];
+    splitTaskSegments(source).forEach(function (part) {
+      if (drafts.length >= MAX_TEXT_TASKS) return;
+      var cleaned = part.replace(/^(还有|另外|以及|顺便|然后|接着|并且|加上|同时|之后|再|接下来)[，,、\s]*/, '').replace(/^[，,、\s]+|[，,、\s]+$/g, '');
+      if (cleaned.length < 2) return;
+      var draft = ruleParseTaskText(cleaned, now);
+      if (drafts.length) {
+        var prev = drafts[drafts.length - 1];
+        var hasQian = BEFORE_DEADLINE_RE.test(cleaned);
+        // 同一段话里省略午别的后续时间段（“下午 2-4 点…，4-6 点…”）：沿用上一条的下午/晚上语境
+        // 只对同一天内、用「点」写且省略午别的后续段生效；带冒号的 24 小时制或写了新日期的段不搬
+        if (prev.start && draft.start && draft.end && !PERIOD_WORD_RE.test(cleaned) && !DAY_WORD_RE.test(cleaned) && cleaned.indexOf(':') < 0 && cleaned.indexOf('：') < 0) {
+          var ps = minuteOf(prev.start), cs = minuteOf(draft.start), ce = minuteOf(draft.end);
+          if (ps !== null && ps >= 720 && cs !== null && ce !== null && ce <= 720 && ce + 720 <= 1440) {
+            draft.start = clockText(cs + 720);
+            draft.end = clockText(ce + 720);
+            if (!hasQian) draft.deadline = String(prev.deadline || '').slice(0, 10) + ' ' + draft.end;
+          }
+        }
+        // 本条没写日期：沿用上一条的日期
+        if (!DAY_WORD_RE.test(cleaned)) {
+          var prevDate = String(prev.deadline || '').slice(0, 10);
+          if (prevDate) {
+            var t = hasQian ? String(draft.deadline || '').slice(11, 16) : (draft.end || String(draft.deadline || '').slice(11, 16));
+            if (t) draft.deadline = prevDate + ' ' + t;
+          }
+        }
+      }
+      drafts.push(draft);
+    });
+    return drafts.length ? drafts : [ruleParseTaskText(source, now)];
+  }
+
+
+  // ------------------------------------------------------------------ 课程表（AI 抓取 / 课程总览）
+  var TIMETABLE_SECTIONS = [['morning', '上午', '08:00'], ['afternoon', '下午', '14:00'], ['evening', '晚上', '19:00']];
+  var TIMETABLE_CLASS_RANGE = [10, 180], TIMETABLE_BREAK_RANGE = [0, 60];
+  var TIMETABLE_MAX_PER_SECTION = 12, TIMETABLE_MAX_TOTAL = 24;
+  function ttInt(value, def, lo, hi) {
+    var n = Math.round(Number(value));
+    if (!isFinite(n) || (value === '' && def != null)) n = def;
+    return Math.max(lo, Math.min(hi, n));
+  }
+  function ttClock(value) {
+    if (value == null || typeof value === 'object' || typeof value === 'boolean') return null;
+    var m = minuteOf(value);
+    return m === null ? null : clockText(m);
+  }
+  function defaultTimetable() {
+    var groups = { morning: [0, 4], afternoon: [4, 4], evening: [8, 4] };
+    var sections = TIMETABLE_SECTIONS.map(function (meta) {
+      var g = groups[meta[0]], periods = [];
+      for (var i = g[0]; i < g[0] + g[1] && i < COURSE_PERIOD_TIMES.length; i++) periods.push({ start: COURSE_PERIOD_TIMES[i][0], end: COURSE_PERIOD_TIMES[i][1] });
+      return { key: meta[0], label: meta[1], start: periods.length ? periods[0].start : meta[2], count: periods.length, periods: periods };
+    });
+    return { name: '默认时间表', class_minutes: 45, break_minutes: 10, sections: sections };
+  }
+  // 按「第一节课开始 + 上课时长 + 课间休息」生成 count 节课（不越过 24:00）
+  function timetableGenerate(start, count, classMin, breakMin) {
+    var cursor = minuteOf(start); if (cursor == null) cursor = 8 * 60;
+    var target = Math.max(0, Math.min(TIMETABLE_MAX_PER_SECTION, parseInt(count, 10) || 0));
+    var cm = ttInt(classMin, 45, TIMETABLE_CLASS_RANGE[0], TIMETABLE_CLASS_RANGE[1]);
+    var bm = ttInt(breakMin, 10, TIMETABLE_BREAK_RANGE[0], TIMETABLE_BREAK_RANGE[1]);
+    var out = [];
+    for (var i = 0; i < target; i++) {
+      if (cursor + cm > 24 * 60) break;
+      out.push({ start: clockText(cursor), end: clockText(cursor + cm) });
+      cursor += cm + bm;
+    }
+    return out;
+  }
+  function defaultSectionStart(key) {
+    for (var i = 0; i < TIMETABLE_SECTIONS.length; i++) if (TIMETABLE_SECTIONS[i][0] === key) return TIMETABLE_SECTIONS[i][2];
+    return '08:00';
+  }
+  // 调整某一段（上午 / 下午 / 晚上）的节数：减少从末尾删，增加接着最后一节往后排
+  function resizeTimetableSection(sec, count, classMin, breakMin) {
+    sec = sec || {};
+    var key = sec.key || 'morning';
+    var label = sec.label || (function () { for (var i = 0; i < TIMETABLE_SECTIONS.length; i++) if (TIMETABLE_SECTIONS[i][0] === key) return TIMETABLE_SECTIONS[i][1]; return '上午'; })();
+    var defStart = defaultSectionStart(key);
+    var existing = [];
+    (sec.periods || []).forEach(function (p) {
+      var ps = ttClock(p && p.start), pe = ttClock(p && p.end);
+      if (ps && pe) existing.push({ start: ps, end: pe });
+    });
+    var target = Math.max(0, Math.min(TIMETABLE_MAX_PER_SECTION, parseInt(count, 10) || 0));
+    var cm = ttInt(classMin, 45, TIMETABLE_CLASS_RANGE[0], TIMETABLE_CLASS_RANGE[1]);
+    var bm = ttInt(breakMin, 10, TIMETABLE_BREAK_RANGE[0], TIMETABLE_BREAK_RANGE[1]);
+    var baseStart = ttClock(sec.start) || (existing.length ? existing[0].start : defStart);
+    var periods = existing.slice(0, target);
+    if (target > existing.length) {
+      var cursor = existing.length ? (minuteOf(existing[existing.length - 1].end) + bm) : minuteOf(baseStart);
+      if (cursor == null) cursor = minuteOf(defStart);
+      while (periods.length < target && cursor != null && cursor + cm <= 24 * 60) {
+        periods.push({ start: clockText(cursor), end: clockText(cursor + cm) });
+        cursor += cm + bm;
+      }
+    }
+    return { key: key, label: label, start: periods.length ? periods[0].start : baseStart, count: periods.length, periods: periods };
+  }
+  function normalizeTimetable(data) {
+    var defaults = defaultTimetable();
+    if (!data || typeof data !== 'object') return defaults;
+    var name = String(data.name == null ? '' : data.name).trim().replace(/\s+/g, ' ').slice(0, 24) || '默认时间表';
+    var cm = ttInt(data.class_minutes, 45, TIMETABLE_CLASS_RANGE[0], TIMETABLE_CLASS_RANGE[1]);
+    var bm = ttInt(data.break_minutes, 10, TIMETABLE_BREAK_RANGE[0], TIMETABLE_BREAK_RANGE[1]);
+    var raw = data.sections, byKey = {};
+    if (raw && Object.prototype.toString.call(raw) === '[object Array]') {
+      raw.forEach(function (sec, idx) {
+        if (!sec || typeof sec !== 'object') return;
+        var key = String(sec.key || (idx < TIMETABLE_SECTIONS.length ? TIMETABLE_SECTIONS[idx][0] : '')).trim();
+        if (key) byKey[key] = sec;
+      });
+    } else if (raw && typeof raw === 'object') {
+      Object.keys(raw).forEach(function (key) { if (raw[key] && typeof raw[key] === 'object') byKey[String(key)] = raw[key]; });
+    }
+    var sections = TIMETABLE_SECTIONS.map(function (meta, idx) {
+      var key = meta[0], defSec = defaults.sections[idx], src = byKey[key];
+      if (!src) return defSec;
+      var periods = [];
+      if (Object.prototype.toString.call(src.periods) === '[object Array]') {
+        src.periods.slice(0, TIMETABLE_MAX_PER_SECTION).forEach(function (entry) {
+          var ps, pe;
+          if (entry && typeof entry === 'object' && Object.prototype.toString.call(entry) !== '[object Array]') { ps = ttClock(entry.start); pe = ttClock(entry.end); }
+          else if (Object.prototype.toString.call(entry) === '[object Array]' && entry.length >= 2) { ps = ttClock(entry[0]); pe = ttClock(entry[1]); }
+          if (ps && pe) periods.push({ start: ps, end: pe });
+        });
+      } else if (src.count != null) {
+        periods = timetableGenerate(ttClock(src.start) || meta[2], src.count, cm, bm);
+      }
+      return { key: key, label: meta[1], start: ttClock(src.start) || (periods.length ? periods[0].start : meta[2]), count: periods.length, periods: periods };
+    });
+    return { name: name, class_minutes: cm, break_minutes: bm, sections: sections };
+  }
+  // 校验时间表；返回中文错误列表（空数组 = 合法）
+  function validateTimetable(data) {
+    var errors = [];
+    if (!data || typeof data !== 'object') return ['时间表数据格式不正确。'];
+    var name = String(data.name == null ? '' : data.name).trim();
+    if (!name) errors.push('请填写时间表名称。');
+    else if (name.length > 24) errors.push('时间表名称不超过 24 个字。');
+    [['class_minutes', '每节课上课时长', TIMETABLE_CLASS_RANGE], ['break_minutes', '课间休息时长', TIMETABLE_BREAK_RANGE]].forEach(function (spec) {
+      var v = Number(data[spec[0]]);
+      if (data[spec[0]] === '' || data[spec[0]] == null || !isFinite(v) || Math.round(v) < spec[2][0] || Math.round(v) > spec[2][1]) errors.push(spec[1] + '需在 ' + spec[2][0] + '–' + spec[2][1] + ' 分钟之间。');
+    });
+    var sections = data.sections;
+    if (Object.prototype.toString.call(sections) !== '[object Array]' || !sections.length) { errors.push('至少需要保留一节课。'); return errors; }
+    var flat = [], total = 0;
+    sections.forEach(function (sec, si) {
+      if (!sec || typeof sec !== 'object') { errors.push('时间表分段数据格式不正确。'); return; }
+      var label = String(sec.label || sec.key || ('第 ' + (si + 1) + ' 段'));
+      var periods = sec.periods;
+      if (Object.prototype.toString.call(periods) !== '[object Array]') { errors.push('「' + label + '」缺少节次时间。'); return; }
+      if (periods.length > TIMETABLE_MAX_PER_SECTION) errors.push('「' + label + '」最多 ' + TIMETABLE_MAX_PER_SECTION + ' 节课。');
+      total += periods.length;
+      periods.forEach(function (entry, pi) {
+        var sText = entry && entry.start, eText = entry && entry.end;
+        var sm = minuteOf(sText), em = minuteOf(eText);
+        if (sm === null || em === null) { errors.push('「' + label + '」第 ' + (pi + 1) + ' 节时间格式应为 HH:MM。'); return; }
+        if (em <= sm) { errors.push('「' + label + '」第 ' + (pi + 1) + ' 节的结束时间需晚于开始时间。'); return; }
+        flat.push([sm, em, label, pi + 1]);
+      });
+    });
+    if (total > TIMETABLE_MAX_TOTAL) errors.push('总节数不能超过 ' + TIMETABLE_MAX_TOTAL + ' 节。');
+    if (!flat.length && !errors.length) errors.push('至少需要保留一节课。');
+    for (var i = 1; i < flat.length; i++) {
+      if (flat[i][0] < flat[i - 1][1]) { errors.push('「' + flat[i - 1][2] + '」第 ' + flat[i - 1][3] + ' 节与「' + flat[i][2] + '」第 ' + flat[i][3] + ' 节时间重叠，请调整上下课时间。'); break; }
+    }
+    return errors;
+  }
+  function regenerateTimetable(data) {
+    var tt = normalizeTimetable(data);
+    tt.sections.forEach(function (sec) {
+      var start = sec.periods.length ? sec.periods[0].start : sec.start;
+      sec.periods = timetableGenerate(start, sec.periods.length, tt.class_minutes, tt.break_minutes);
+      sec.count = sec.periods.length;
+      sec.start = sec.periods.length ? sec.periods[0].start : start;
+    });
+    return tt;
+  }
+  function timetablePeriods(config) {
+    var tt = normalizeTimetable(config), out = [];
+    tt.sections.forEach(function (sec) { sec.periods.forEach(function (p) { out.push([p.start, p.end]); }); });
+    return out;
+  }
+  function loadTimetable() { return normalizeTimetable(readStore(KEYS.timetable, null)); }
+  function saveTimetable(config) { var clean = normalizeTimetable(config); writeStore(KEYS.timetable, clean); return clean; }
+  function coursePrompt(periodTimes) {
+    if (!periodTimes || !periodTimes.length) return COURSE_PROMPT;
+    var listed = periodTimes.map(function (p, i) { return '第' + (i + 1) + '节 ' + p[0] + '–' + p[1]; }).join('、');
+    return COURSE_PROMPT + '\n\n【用户自定义作息时间表（必须使用）】' + listed + '。当课表只给出节次（如「第3-4节」「3,4节」）时，必须用这份时间表换算：开始时间取第 a 节的开始、结束时间取第 b 节的结束，不要使用上文「常见高校作息」的默认时间。页面直接给了 HH:MM 时间或页面自带作息时间表时，仍以页面为准。';
+  }
+
+
+  var COURSE_WEEK_MAX = 30;
+  function weekDaysFor(startDate, weekNo) {
+    var base = parseDateOnly(startDate) || new Date();
+    base = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+    var monday = addDays(base, -weekdayIndex(base));
+    var n = parseInt(weekNo, 10) || 0;
+    if (n < 1) return [];
+    var ws = addDays(monday, (n - 1) * 7), out = [];
+    for (var i = 0; i < 7; i++) out.push(addDays(ws, i));
+    return out;
+  }
+  // 时间表节次时间变化后，把起止时刻匹配旧节次边界的课程同步映射到新时间表
+  function remapCoursesToTimetable(courses, oldTt, newTt) {
+    var oldTimes = timetablePeriods(oldTt), newTimes = timetablePeriods(newTt);
+    var list = (courses || []).slice();
+    if (!oldTimes.length || !newTimes.length) return list;
+    return list.map(function (c) {
+      if (!c || typeof c !== 'object') return c;
+      var ps = minuteOf(c.start), pe = minuteOf(c.end), si = -1, ei = -1;
+      oldTimes.forEach(function (p, i) {
+        if (si < 0 && minuteOf(p[0]) === ps) si = i;
+        if (ei < 0 && minuteOf(p[1]) === pe) ei = i;
+      });
+      if (si < 0 || ei < 0) return c;
+      var np1 = newTimes[Math.min(si, newTimes.length - 1)], np2 = newTimes[Math.min(ei, newTimes.length - 1)];
+      if (!np1 || !np2 || minuteOf(np2[1]) <= minuteOf(np1[0])) return c;
+      var out = {};
+      for (var k in c) if (Object.prototype.hasOwnProperty.call(c, k)) out[k] = c[k];
+      out.start = np1[0]; out.end = np2[1];
+      return out;
+    });
+  }
+
+  var COURSE_PROMPT =     '你是「TickPlan」的课程表解析助手。用户会给出一段从教务系统课表页面抓下来的文本（可能带 HTML 残留、表格竖线、重复表头、导航文字等）。请从中提取每一门课的每一次上课安排，严格输出 JSON。\n' +
+    '\n' +
+    '需要提取的字段：\n' +
+    '- name：课程名称（如「高等数学」「大学英语（3）」），保留课程名原文，不要带节次 / 教室 / 周次；\n' +
+    '- day：星期几，周一 = 1、周二 = 2 … 周日 = 7；\n' +
+    '- start / end：上课时间段，24 小时制 HH:MM。页面直接给了时间就直接用；给的是节次（如「第3-4节」「3,4节」）就按常见高校作息换算：1节 08:00–08:45、2节 08:55–09:40、3节 10:00–10:45、4节 10:55–11:40、5节 14:00–14:45、6节 14:55–15:40、7节 16:00–16:45、8节 16:55–17:40、9节 19:00–19:45、10节 19:55–20:40、11节 20:50–21:35、12节 21:40–22:25（「第3-4节」= 08:00–09:40 的连续区间；如果页面自带作息时间表，以页面的时间为准）；\n' +
+    '- room：教室（含楼栋 / 门牌，如「教A-201」「一教B203」），没有就填 ""；\n' +
+    '- weeks：上课周期的原文（如「1-16周」「1-8,10-16周」「单周」「双周」）；\n' +
+    '- week_start / week_end：起止周（整数，如 1 和 16；单周 / 双周也给出覆盖的周范围）；week_parity：all（每周）/ odd（单周）/ even（双周）。\n' +
+    '\n' +
+    '解析规则：\n' +
+    '- 课表常见形态是一周一张表：行是节次 / 时间，列是星期，或每行「星期X 第N节 课程名 教室 周次」；请结合表头理解每个格子属于星期几、第几节；格子里的每个时间段分别输出一条；\n' +
+    '- 同一门课在不同星期 / 不同时间段 / 不同教室 / 不同周次，各输出一条；\n' +
+    '- 一门课列表里出现多个周次段（如 1-8,10-16周）时，weeks 保留原文，week_start 取最早周、week_end 取最晚周；\n' +
+    '- 页面里如果列出了作息时间表（如「第1节 08:00-08:45」），请用它来换算节次；\n' +
+    '- 忽略导航、按钮、学期说明、考试周、校历等非上课条目；不要编造页面上没有的课；\n' +
+    '- 没有识别到任何课程时输出 {"courses":[]}。\n' +
+    '\n' +
+    '只输出 JSON 对象，不要 Markdown 或解释：\n' +
+    '{"courses":[{"name":"高等数学","day":1,"start":"08:00","end":"09:40","room":"教A-201","weeks":"1-16周","week_start":1,"week_end":16,"week_parity":"all"}]}';
+  var COURSE_DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  var COURSE_PERIOD_TIMES = [['08:00', '08:45'], ['08:55', '09:40'], ['10:00', '10:45'], ['10:55', '11:40'], ['14:00', '14:45'], ['14:55', '15:40'], ['16:00', '16:45'], ['16:55', '17:40'], ['19:00', '19:45'], ['19:55', '20:40'], ['20:50', '21:35'], ['21:40', '22:25']];
+
+  function courseDayNumber(v) {
+    if (v == null || typeof v === 'boolean') return null;
+    if (typeof v === 'number') { var n = Math.floor(v); return n >= 1 && n <= 7 ? n : null; }
+    var s = String(v).trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) return courseDayNumber(parseInt(s, 10));
+    var m = /(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(s);
+    if (m) return '一二三四五六日天'.indexOf(m[1]) + 1;
+    var low = s.toLowerCase(), keys = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+    for (var i = 0; i < keys.length; i++) if (low.indexOf(keys[i]) === 0) return i + 1;
+    return null;
+  }
+  function periodRange(value, periodTimes) {
+    var rawTimes = (periodTimes && periodTimes.length) ? periodTimes : COURSE_PERIOD_TIMES;
+    var times = [];
+    rawTimes.forEach(function (entry) {
+      var a, b;
+      if (entry && typeof entry === 'object' && Object.prototype.toString.call(entry) !== '[object Array]') { a = entry.start; b = entry.end; }
+      else if (Object.prototype.toString.call(entry) === '[object Array]' && entry.length >= 2) { a = entry[0]; b = entry[1]; }
+      var s = minuteOf(a), e = minuteOf(b);
+      if (s != null && e != null && e > s) times.push([s, e]);
+    });
+    if (!times.length) times = COURSE_PERIOD_TIMES.map(function (p) { return [minuteOf(p[0]), minuteOf(p[1])]; });
+    var nums = [];
+    if (Object.prototype.toString.call(value) === '[object Array]') {
+      value.forEach(function (v) { if (/^\d+$/.test(String(v).trim())) nums.push(parseInt(v, 10)); });
+    } else {
+      var re = /\d{1,2}/g, m, str = String(value == null ? '' : value);
+      while ((m = re.exec(str)) !== null) nums.push(parseInt(m[0], 10));
+    }
+    nums = nums.filter(function (n) { return n >= 1 && n <= times.length; });
+    if (!nums.length) return null;
+    var a = Math.min.apply(null, nums), b = Math.max.apply(null, nums);
+    var s = times[a - 1][0], e = times[b - 1][1];
+    if (s == null || e == null || e <= s) return null;
+    return [s, e];
+  }
+  function normalizeCourse(data, periodTimes) {
+    if (!data || typeof data !== 'object') return null;
+    var name = String(data.name || data.title || data.course || '').replace(/\s+/g, ' ').replace(/^[ ，,;；|]+|[ ，,;；|]+$/g, '').slice(0, 40);
+    if (!name) return null;
+    var day = courseDayNumber(data.day != null ? data.day : data.weekday);
+    if (day == null) return null;
+    var sm = minuteOf(data.start), em = minuteOf(data.end);
+    if ((sm == null || em == null) && (data.periods != null || data.period != null)) {
+      var pr = periodRange(data.periods != null ? data.periods : data.period, periodTimes);
+      if (pr) { sm = pr[0]; em = pr[1]; }
+    }
+    if (sm == null || em == null || em <= sm) return null;
+    var room = String(data.room || data.classroom || data.location || '').replace(/\s+/g, ' ').replace(/^[ ，,;；|]+|[ ，,;；|]+$/g, '').slice(0, 40);
+    var weeks = String(data.weeks || '').trim().slice(0, 40);
+    var parity = String(data.week_parity || data.parity || '').trim().toLowerCase();
+    if (['all', 'odd', 'even'].indexOf(parity) < 0) {
+      parity = (weeks.indexOf('单') >= 0 && weeks.indexOf('双') < 0) ? 'odd' : ((weeks.indexOf('双') >= 0 && weeks.indexOf('单') < 0) ? 'even' : 'all');
+    }
+    var ws = parseInt(data.week_start, 10), we = parseInt(data.week_end, 10);
+    if (isNaN(ws) || isNaN(we) || ws < 1 || we < 1 || ws > we) {
+      var wm = /(\d{1,2})\s*[-–—~～至]\s*(\d{1,2})\s*周/.exec(weeks);
+      if (wm) { ws = Math.min(parseInt(wm[1], 10), parseInt(wm[2], 10)); we = Math.max(parseInt(wm[1], 10), parseInt(wm[2], 10)); }
+      else {
+        var w1 = /(\d{1,2})\s*周/.exec(weeks);
+        if (isNaN(ws) && w1) { ws = parseInt(w1[1], 10); we = ws; }
+        if (isNaN(ws) || ws < 1) ws = 1;
+        if (isNaN(we) || we < ws) we = Math.max(ws, 16);
+      }
+    }
+    if (!weeks) weeks = ws + '-' + we + '周' + (parity === 'odd' ? '（单周）' : parity === 'even' ? '（双周）' : '');
+    var semId = data.semesterId != null ? String(data.semesterId) : (data.semester_id != null ? String(data.semester_id) : '');
+    return { semesterId: semId, name: name, day: day, start: clockText(sm), end: clockText(em), room: room, weeks: weeks, week_start: ws, week_end: we, week_parity: parity };
+  }
+  function normalizeCourses(items, periodTimes) {
+    var out = [], seen = {};
+    (items || []).forEach(function (it) {
+      var c = normalizeCourse(it, periodTimes);
+      if (!c) return;
+      var key = [c.semesterId || '', c.name, c.day, c.start, c.end, c.weeks].join('|');
+      if (seen[key]) return;
+      seen[key] = true;
+      out.push(c);
+    });
+    out.sort(function (a, b) {
+      if (a.day !== b.day) return a.day - b.day;
+      var sa = minuteOf(a.start) || 0, sb = minuteOf(b.start) || 0;
+      if (sa !== sb) return sa - sb;
+      return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
+    });
+    return out;
+  }
+  function loadCourses() { var raw = readStore(KEYS.courses, []); return normalizeCourses(Array.isArray(raw) ? raw : [], timetablePeriods(loadTimetable())); }
+  function saveCourses(list) { writeStore(KEYS.courses, normalizeCourses(list || [], timetablePeriods(loadTimetable()))); }
+
+  // ---- 学期与本周课程 ----
+  function defaultSemesterStart() { var now = new Date(); return dateKey(addDays(now, -weekdayIndex(now))); }
+  function parseDateOnly(s) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s == null ? '' : s));
+    return m ? new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10)) : null;
+  }
+  function daysBetween(a, b) {
+    return Math.round((Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) - Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000);
+  }
+  function copyCourse(c, sid) {
+    var o = {};
+    for (var k in c) if (Object.prototype.hasOwnProperty.call(c, k)) o[k] = c[k];
+    o.semesterId = sid;
+    return o;
+  }
+  function loadSemesters() {
+    var store = readStore(KEYS.semesters, null);
+    var list = store && Object.prototype.toString.call(store.list) === '[object Array]'
+      ? store.list.filter(function (s) { return s && s.id && s.name; }).map(function (s) { return { id: String(s.id), name: String(s.name).slice(0, 20), startDate: String(s.startDate || defaultSemesterStart()).slice(0, 10) }; })
+      : [];
+    if (!list.length) {
+      list = [{ id: 's' + Date.now(), name: '当前学期', startDate: defaultSemesterStart() }];
+      store = { currentId: list[0].id, list: list };
+      writeStore(KEYS.semesters, store);
+    } else if (!store || store.currentId == null) {
+      store = { currentId: list[0].id, list: list };
+      writeStore(KEYS.semesters, store);
+    }
+    // 迁移旧课程：没有学期归属的归到第一个学期
+    var rawCourses = readStore(KEYS.courses, []);
+    if (Object.prototype.toString.call(rawCourses) === '[object Array]' && rawCourses.length) {
+      var changed = false, firstId = list[0].id;
+      var fixed = rawCourses.map(function (c) {
+        if (c && !c.semesterId && !c.semester_id) { changed = true; return copyCourse(c, firstId); }
+        return c;
+      });
+      if (changed) writeStore(KEYS.courses, fixed);
+    }
+    var cur = store.currentId;
+    if (!list.some(function (s) { return s.id === cur; })) cur = list[0].id;
+    if (store.currentId !== cur) { store = { currentId: cur, list: list }; writeStore(KEYS.semesters, store); }
+    return store;
+  }
+  function saveSemesters(store) { writeStore(KEYS.semesters, store); }
+  function currentSemester() {
+    var st = loadSemesters();
+    for (var i = 0; i < st.list.length; i++) if (st.list[i].id === st.currentId) return st.list[i];
+    return st.list[0];
+  }
+  function semesterCourses(semId) {
+    var sid = String(semId == null ? currentSemester().id : semId);
+    return loadCourses().filter(function (c) { return String(c.semesterId || '') === sid; });
+  }
+  function weekInfo(startDate, now) {
+    now = now || new Date();
+    var start = parseDateOnly(startDate) || new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var sm = addDays(start, -weekdayIndex(start));
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var weekNo = Math.floor(daysBetween(sm, today) / 7) + 1;
+    if (weekNo < 1) return { week: weekNo, start: sm, end: addDays(sm, 6), days: [] };
+    var ws = addDays(sm, (weekNo - 1) * 7);
+    var days = [];
+    for (var i = 0; i < 7; i++) days.push(addDays(ws, i));
+    return { week: weekNo, start: ws, end: addDays(ws, 6), days: days };
+  }
+  function courseInWeek(c, weekNo) {
+    var ws = parseInt(c.week_start, 10); if (!isFinite(ws)) ws = 1;
+    var we = parseInt(c.week_end, 10); if (!isFinite(we)) we = 16;
+    if (ws > we) { var tmp = ws; ws = we; we = tmp; }
+    if (weekNo < ws || weekNo > we) return false;
+    var parity = String(c.week_parity || 'all');
+    if (parity === 'odd' && weekNo % 2 === 0) return false;
+    if (parity === 'even' && weekNo % 2 === 1) return false;
+    return true;
+  }
+  // ---- 课程 → 排程占用（排程避开上课时间，与 core.course_busy_by_date 一致） ----
+  function busyRanges(busy) {
+    var raw = [];
+    (busy || []).forEach(function (item) {
+      var a = null, b = null;
+      if (item && typeof item === 'object' && !(item instanceof Array)) { a = item.start; b = item.end; }
+      else if (item instanceof Array && item.length >= 2) { a = item[0]; b = item[1]; }
+      else return;
+      var s = typeof a === 'number' ? a : minuteOf(a), e = typeof b === 'number' ? b : minuteOf(b);
+      if (s != null && e != null && e > s) raw.push([s, e]);
+    });
+    raw.sort(function (x, y) { return (x[0] - y[0]) || (x[1] - y[1]); });
+    var merged = [];
+    raw.forEach(function (p) {
+      if (merged.length && p[0] <= merged[merged.length - 1][1]) merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], p[1]);
+      else merged.push([p[0], p[1]]);
+    });
+    return merged;
+  }
+  function subtractBusyIntervals(start, end, busy) {
+    var s0 = typeof start === 'number' ? start : minuteOf(start), e0 = typeof end === 'number' ? end : minuteOf(end);
+    if (s0 == null || e0 == null || e0 <= s0) return [];
+    var free = [], cursor = s0;
+    busyRanges(busy).forEach(function (p) {
+      if (p[1] <= cursor || p[0] >= e0) return;
+      if (p[0] > cursor) free.push([cursor, Math.min(p[0], e0)]);
+      cursor = Math.max(cursor, p[1]);
+    });
+    if (cursor < e0) free.push([cursor, e0]);
+    return free;
+  }
+  function semesterWeekNo(startDate, day) {
+    var base = parseDateOnly(startDate) || new Date();
+    base = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+    var monday = addDays(base, -weekdayIndex(base));
+    var target = day instanceof Date ? new Date(day.getFullYear(), day.getMonth(), day.getDate()) : (parseDateOnly(day) || new Date());
+    return Math.floor(daysBetween(monday, target) / 7) + 1;
+  }
+  function courseBusyByDate(courses, semesterStart, startDay, endDay) {
+    var out = {};
+    if (!(courses instanceof Array) || !courses.length || !startDay || !endDay) return out;
+    var day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate());
+    var end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate());
+    while (day.getTime() <= end.getTime()) {
+      var wn = semesterStart ? semesterWeekNo(semesterStart, day) : null;
+      if (wn !== null && wn < 1) { day = addDays(day, 1); continue; }
+      var busy = [];
+      courses.forEach(function (c) {
+        if (!c) return;
+        if (parseInt(c.day, 10) !== weekdayIndex(day) + 1) return;
+        if (wn !== null && !courseInWeek(c, wn)) return;
+        var s = minuteOf(c.start), e = minuteOf(c.end);
+        if (s != null && e != null && e > s) busy.push([s, e, c.name || '课程']);
+      });
+      if (busy.length) {
+        busy.sort(function (x, y) { return (x[0] - y[0]) || (x[1] - y[1]); });
+        out[dateKey(day)] = busy;
+      }
+      day = addDays(day, 1);
+    }
+    return out;
+  }
+  function busyForDate(busyMap, day, courses, semesterStart) {
+    var key = dateKey(day);
+    if (busyMap && busyMap[key]) return busyMap[key];
+    if (!courses || !courses.length) return [];
+    return courseBusyByDate(courses, semesterStart, day, day)[key] || [];
+  }
+
+  // 把当前学期课程按周次展开成 {dateKey: [课程时间块]}，供首页今日 / 日历 / 排程页同步显示
+  function courseOccurrencesByDate(courses, semesterStart, startDay, endDay) {
+    var out = {};
+    if (!(courses instanceof Array) || !courses.length || !startDay || !endDay) return out;
+    var day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate());
+    var end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate());
+    if (end.getTime() < day.getTime()) return out;
+    while (day.getTime() <= end.getTime()) {
+      var wn = semesterStart ? semesterWeekNo(semesterStart, day) : null;
+      if (wn !== null && wn < 1) { day = addDays(day, 1); continue; }
+      var items = [], key = dateKey(day), states = loadCourseStates();
+      courses.forEach(function (c) {
+        if (!c) return;
+        if (parseInt(c.day, 10) !== weekdayIndex(day) + 1) return;
+        if (wn !== null && !courseInWeek(c, wn)) return;
+        var s = minuteOf(c.start), e = minuteOf(c.end);
+        if (s == null || e == null || e <= s) return;
+        var title = c.name || '课程', sTxt = clockText(s), eTxt = clockText(e);
+        var stKey = [key, title, sTxt, eTxt].join('|');
+        var st = states[stKey] && typeof states[stKey] === 'object' ? states[stKey] : {};
+        // 课程不需要点击完成：过了下课时间就自动视为已完成（灰色）
+        var endStamp = day.getTime() + e * 60000;
+        items.push({
+          id: stKey, courseKey: stKey, date: key, start: sTxt, end: eTxt, s: s, e: e,
+          title: title, subject: courseSubject(title), room: c.room || '',
+          isCourse: true, is_course: true,
+          status: endStamp <= Date.now() ? 'done' : 'todo',
+          priority: ['high', 'medium', 'low'].indexOf(st.priority) >= 0 ? st.priority : 'medium'
+        });
+      });
+      if (items.length) {
+        items.sort(function (a, b) { return (a.s - b.s) || (a.title < b.title ? -1 : (a.title > b.title ? 1 : 0)); });
+        out[key] = items;
+      }
+      day = addDays(day, 1);
+    }
+    return out;
+  }
+
+  function coursesForWeek(courses, weekNo) {
+    return (courses || []).filter(function (c) { return c && courseInWeek(c, weekNo); }).slice().sort(function (a, b) {
+      if (a.day !== b.day) return a.day - b.day;
+      var sa = minuteOf(a.start) || 0, sb = minuteOf(b.start) || 0;
+      if (sa !== sb) return sa - sb;
+      return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
+    });
+  }
+
+  function looksLikeCourseRoom(t) {
+    var s = String(t || '').trim(); if (!s || s.length > 24) return false;
+    if (/教室|教学楼|实验楼|机房|实验室|报告厅|体育馆|校区|讲堂/.test(s)) return true;
+    if (/[教楼馆室]/.test(s) && /\d/.test(s)) return true;
+    if (/[\u4e00-\u9fff]?[A-Za-z]\s*[-－]\s*\d{1,4}$/.test(s)) return true;
+    if (/(?:[A-Za-z]{1,4}\s*[-－]?\s*)?[A-Za-z]?\d{1,2}[-－]\d{2,4}$/.test(s)) return true;
+    if (/^[A-Za-z]{1,3}\d{3,4}$/.test(s)) return true;
+    return false;
+  }
+  function looksLikeCourseName(t) {
+    var s = String(t || '').trim(); if (s.length < 2) return false;
+    if (/^[\d\s.,%()（）\-–—\/]+$/.test(s)) return false;
+    if (/(老师|教授|讲师|助教|学分|学时|人数|选课|考试|考查|必修|选修|限选|任选)$/.test(s)) return false;
+    return /[\u4e00-\u9fff]{2,}|[A-Za-z]{3,}/.test(s);
+  }
+  function ruleParseCourses(text, periodTimes) {
+    var source = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+    var colDays = {}, colCount = 0, lines = [];
+    source.split(/[\n；;]+/).forEach(function (rawLine) {
+      var cells = rawLine.split(/[|｜]/).map(function (c) { return c.replace(/\s+/g, ' ').trim(); });
+      if (cells.length >= 2 && !/\d{1,2}\s*[:：]\s*\d{2}/.test(rawLine)) {
+        var mapped = {}, cnt = 0;
+        cells.forEach(function (cell, idx) {
+          var cm = /(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(cell);
+          if (cm && cell.length <= 10) { mapped[idx] = '一二三四五六日天'.indexOf(cm[1]) + 1; cnt++; }
+        });
+        var firstIsWeekday = /(?:周|星期|礼拜)\s*[一二三四五六日天]/.test(cells[0] || '');
+        if (cnt >= 2 || (cnt >= 1 && !firstIsWeekday)) { colDays = mapped; colCount = cnt; return; }
+      }
+      if (colCount && cells.length >= 2 && !/(?:周|星期|礼拜)\s*[一二三四五六日天]/.test(rawLine)) {
+        var first = cells[0];
+        Object.keys(colDays).forEach(function (idx) {
+          var i = parseInt(idx, 10);
+          if (i < cells.length && cells[i]) lines.push(COURSE_DAY_LABELS[colDays[i] - 1] + ' ' + first + ' ' + cells[i]);
+        });
+        return;
+      }
+      lines.push(rawLine);
+    });
+    var out = [];
+    lines.forEach(function (rawLine) {
+      var line = rawLine.replace(/[ \t\u3000]+/g, ' ').trim();
+      if (line.length < 4) return;
+      var dm = /(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(line); if (!dm) return;
+      var day = '一二三四五六日天'.indexOf(dm[1]) + 1;
+      var used = [dm[0]], sm = null, em = null;
+      var tm = /(\d{1,2})\s*[:：]\s*(\d{2})\s*(?:[-–—~～至到]+)\s*(\d{1,2})\s*[:：]\s*(\d{2})/.exec(line);
+      if (tm) { sm = parseInt(tm[1], 10) * 60 + parseInt(tm[2], 10); em = parseInt(tm[3], 10) * 60 + parseInt(tm[4], 10); used.push(tm[0]); }
+      else {
+        var pm = /(?:第\s*)?(\d{1,2})\s*(?:[-–—~～至到、,]\s*(?:第\s*)?(\d{1,2})\s*)?节/.exec(line);
+        if (pm) { var pr = periodRange(pm[2] ? [pm[1], pm[2]] : [pm[1]], periodTimes); if (pr) { sm = pr[0]; em = pr[1]; used.push(pm[0]); } }
+      }
+      if (sm == null || em == null || em <= sm) return;
+      var weeks = '', parity = 'all', ws = 1, we = 16;
+      var wm = /(\d{1,2})\s*[-–—~～至]\s*(\d{1,2})\s*周/.exec(line), w1 = null;
+      if (wm) { ws = Math.min(parseInt(wm[1], 10), parseInt(wm[2], 10)); we = Math.max(parseInt(wm[1], 10), parseInt(wm[2], 10)); weeks = wm[0]; used.push(wm[0]); }
+      else { w1 = /(?:第\s*)?(\d{1,2})\s*周/.exec(line); if (w1) { ws = we = parseInt(w1[1], 10); weeks = w1[0]; used.push(w1[0]); } }
+      var tail = wm ? line.slice(wm.index + wm[0].length, wm.index + wm[0].length + 10) : line;
+      var head = line.slice(0, dm.index);
+      var oddHit = (/单/.test(tail) && !/双/.test(tail)) || /单周/.test(head);
+      var evenHit = (/双/.test(tail) && !/单/.test(tail)) || /双周/.test(head);
+      if (oddHit && !evenHit) { parity = 'odd'; weeks = weeks.indexOf('单') >= 0 ? weeks : (weeks ? weeks + '（单周）' : '单周'); }
+      else if (evenHit && !oddHit) { parity = 'even'; weeks = weeks.indexOf('双') >= 0 ? weeks : (weeks ? weeks + '（双周）' : '双周'); }
+      var rest = line;
+      used.forEach(function (p) { if (p) rest = rest.replace(p, ' '); });
+      rest = rest.replace(/(?:周|星期|礼拜)\s*[一二三四五六日天]/g, ' ').replace(/[（(]?\s*(?:单周|双周)\s*[）)]?/g, ' ');
+      rest = rest.replace(/[ \t\u3000]+/g, ' ').trim();
+      var tokens = rest.split(/[|｜\t ]+/).map(function (t2) { return t2.replace(/^[ ，,;；|·.、\-–—]+|[ ，,;；|·.、\-–—]+$/g, ''); }).filter(function (t2) { return t2; });
+      var room = '', name = '';
+      tokens.forEach(function (tok) { var clean = tok.replace(/^(?:教室|上课地点|地点|室)[:：]?\s*/, '').trim(); if (!room && clean && looksLikeCourseRoom(clean)) room = clean.slice(0, 40); });
+      tokens.forEach(function (tok) { if (name || tok === room) return; if (looksLikeCourseName(tok)) name = tok.slice(0, 40); });
+      if (!name) return;
+      out.push({ name: name, day: day, start: clockText(sm), end: clockText(em), room: room, weeks: weeks || (ws + '-' + we + '周'), week_start: ws, week_end: we, week_parity: parity });
+    });
+    return normalizeCourses(out, periodTimes);
+  }
+  function parseCourseList(payload, periodTimes) {
+    var data = payload;
+    if (data && typeof data === 'object' && !(data instanceof Array)) {
+      var keys = ['courses', 'items', 'list', 'data', 'lessons', 'schedule'], picked = null;
+      for (var i = 0; i < keys.length; i++) if (data[keys[i]] instanceof Array) { picked = data[keys[i]]; break; }
+      if (!picked && data.course && typeof data.course === 'object') picked = [data.course];
+      if (!picked) throw 'bad_response';
+      data = picked;
+    }
+    if (!(data instanceof Array)) throw 'bad_response';
+    return normalizeCourses(data, periodTimes);
+  }
+  var LOGIN_HINTS = ['用户登录', '统一身份认证', '扫码登录', '微信扫码', '忘记密码', '请先登录', '登录超时', '重新登录', '账号登录', '密码登录', '验证码登录', '用户认证'];
+  var LOGIN_PAGE_MESSAGE = '该网址需要先登录教务系统。已为你打开应用内网页，登录后进入课表页，点顶部「抓取当前页」即可由 AI 自动识别课程；也可在浏览器登录后把课表文字或网页源代码粘贴到下面点「从文本提取」。';
+  function looksLikeLoginPage(text) {
+    var compact = String(text == null ? '' : text).replace(/\s+/g, '');
+    if (!compact || compact.length > 800) return false;
+    var hits = 0;
+    LOGIN_HINTS.forEach(function (h) { if (compact.indexOf(h) >= 0) hits++; });
+    if (hits >= 2) return true;
+    return hits >= 1 && compact.length < 220;
+  }
+  var HTML_SKIP_TAGS = /^(script|style|noscript|template|svg|head|iframe)$/;
+  var HTML_BLOCK_TAGS = /^(p|div|li|ul|ol|h[1-6]|section|article|header|footer|tr|td|th|table|tbody|thead|nav|form|button|option|dt|dd|caption)$/;
+  function htmlNodeText(root) {
+    var parts = [];
+    (function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) { parts.push(node.nodeValue || ''); return; }
+      if (node.nodeType !== 1) return;
+      var tag = String(node.tagName || '').toLowerCase();
+      if (HTML_SKIP_TAGS.test(tag)) return;
+      if (tag === 'br') { parts.push('\n'); return; }
+      var block = HTML_BLOCK_TAGS.test(tag);
+      if (block) parts.push(' ');
+      for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
+      if (block) parts.push(' ');
+    })(root);
+    return parts.join('').replace(/[ \t\u3000]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{2,}/g, '\n').trim();
+  }
+  function stripHtmlToText(html) {
+    var s = String(html == null ? '' : html);
+    if (/<[a-z][\s\S]*>/i.test(s)) {
+      try {
+        if (typeof DOMParser === 'function') {
+          var doc = new DOMParser().parseFromString(s, 'text/html');
+          if (doc && doc.body) {
+            [].slice.call(doc.querySelectorAll('script,style,noscript,template,svg,head,iframe')).forEach(function (n) { if (n.parentNode) n.parentNode.removeChild(n); });
+            var rows = [];
+            [].slice.call(doc.querySelectorAll('tr')).forEach(function (tr) {
+              var cells = [];
+              [].slice.call(tr.querySelectorAll('td,th')).forEach(function (td) { cells.push(htmlNodeText(td).replace(/\s+/g, ' ')); });
+              if (cells.some(function (c) { return c; })) rows.push(cells.join(' | '));
+            });
+            if (rows.length) return rows.join('\n');
+            return htmlNodeText(doc.body).replace(/\s+/g, ' ').trim();
+          }
+        }
+      } catch (e) {}
+      s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<br\s*\/?>/gi, ' ').replace(/<\/(td|th)>/gi, ' | ').replace(/<[^>]+>/g, ' ');
+    }
+    return s.replace(/[ \t\u3000]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
+  }
+  function getTextUrl(url, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var target = String(url || '').trim();
+      if (!/^https?:\/\//i.test(target)) { reject('bad_url'); return; }
+      timeoutMs = timeoutMs || 15000;
+      if (window.AndroidBridge && window.AndroidBridge.getText) {
+        var id = 'g' + (++reqSeq) + '_' + Date.now();
+        var timer = setTimeout(function () { if (pendingReqs[id]) { delete pendingReqs[id]; reject('timeout'); } }, timeoutMs + 4000);
+        pendingReqs[id] = {
+          resolve: function (res) {
+            clearTimeout(timer);
+            if (res && res.ok) resolve(String(res.body == null ? '' : res.body));
+            else if (res && res.error === 'timeout') reject('timeout');
+            else if (res && res.status) reject('http:' + res.status);
+            else reject('network');
+          },
+          reject: reject, timer: timer
+        };
+        try { window.AndroidBridge.getText(id, target, timeoutMs); } catch (e) { clearTimeout(timer); delete pendingReqs[id]; reject('network'); }
+        return;
+      }
+      if (typeof fetch === 'function') {
+        var timer2 = setTimeout(function () { reject('timeout'); }, timeoutMs + 2000);
+        fetch(target, { method: 'GET' }).then(function (r) {
+          return r.text().then(function (txt) { clearTimeout(timer2); if (!r.ok) reject('http:' + r.status); else resolve(txt); });
+        }).catch(function () { clearTimeout(timer2); reject('network'); });
+        return;
+      }
+      reject('network');
+    });
+  }
+  function extractCoursesFromText(text) {
+    var now = new Date();
+    var src = String(text == null ? '' : text);
+    var periodTimes = timetablePeriods(loadTimetable());
+    var fromUrl = String(state.courseInputLabel || '').indexOf('从网址抓取') === 0;
+    // 粘贴的是网页源代码（含 HTML 标签）时先转成纯文本，保留表格行
+    if (/<[a-zA-Z][^>]*>/.test(src)) {
+      var converted = stripHtmlToText(src);
+      if (converted) src = converted;
+    }
+    if (fromUrl && looksLikeLoginPage(src)) return Promise.resolve({ mode: 'none', courses: [], message: LOGIN_PAGE_MESSAGE });
+    function byRule(code) {
+      var cs = ruleParseCourses(src, periodTimes);
+      var prefix = (!code || code === 'missing_key') ? '未配置 DeepSeek Key，' : (fallbackInfo(code)[1] + ' ');
+      if (cs.length) return { mode: 'rule', courses: cs, message: prefix + '已用本地规则识别课程，请核对。' };
+      return { mode: 'none', courses: [], message: prefix + '未能识别到课程：若网址需要登录教务系统，请登录后把课表页面文字（或网页源代码）粘贴到文本框再试。' };
+    }
+    if (!deepseekEnabled()) return Promise.resolve(byRule('missing_key'));
+    if (src.length < 8) return Promise.resolve({ mode: 'none', courses: [], message: '网页 / 文本内容太少，没有可识别的课程信息。请登录教务系统后复制课表页面内容（或网页源代码）粘贴到文本框再提取。' });
+    var user = '当前时间 now：' + fmtDT(now) + '（' + WEEKDAYS[weekdayIndex(now)] + '）\n来源：' + (state.courseInputLabel || '用户粘贴的课表文字') + '\n'
+      + (src.length > 16000 ? '（网页文本较长，以下为前 16000 字）\n' : '') + '课程表内容：\n<<<\n' + src.slice(0, 16000) + '\n>>>';
+    return aiChat(coursePrompt(periodTimes), user, 2400).then(function (payload) {
+      var list = parseCourseList(payload, periodTimes);
+      if (list.length) return { mode: 'ai', courses: list, message: '' };
+      return { mode: 'ai', courses: [], message: 'AI 没有从页面中识别到课程：该网址可能需要登录，或课表由登录后的脚本动态加载。请在浏览器登录后打开课表页，全选复制页面上的课表文字（或复制网页源代码中的课表表格）粘贴到下面再点「从文本提取」。' };
+    }).catch(function (err) {
+      return byRule(typeof err === 'string' ? err : 'api_error');
+    });
+  }
+  // 12 个预设课程色（与桌面端一致）：只按课程名稳定分配，不在界面提供颜色设置
+  function subjectTone(subject) {
+    var i = (SUBJECTS || []).indexOf(String(subject == null ? '' : subject));
+    return i < 0 ? Math.max(0, (SUBJECTS || []).length - 1) : i;
+  }
+  // 课程归到任务科目的 7 类之一（与 core.course_subject 一致），沿用任务配色
+  function courseSubject(name) {
+    var t = String(name == null ? '' : name).trim().toLowerCase();
+    var rules = [
+      ['大学英语', ['英语', '英文', 'english', '外语']],
+      ['程序设计', ['程序', '编程', '计算机', '数据结构', '算法', '操作系统', '网络', '软件', '编译', '数据库', 'java', 'python', 'c语言']],
+      ['高等数学', ['高等数学', '高数', '数学', '线性代数', '线代', '概率', '统计', '离散', '微积分', '物理', '化学']],
+      ['通识课', ['语文', '历史', '思政', '马克思', '毛概', '体育', '艺术', '音乐', '心理', '职业', '形势']]
+    ];
+    for (var i = 0; i < rules.length; i++) {
+      for (var j = 0; j < rules[i][1].length; j++) if (t.indexOf(rules[i][1][j]) >= 0) return rules[i][0];
+    }
+    return '专业课';
+  }
+  function courseStateKey(c) {
+    c = c || {};
+    return [c.date || '', c.title || c.name || '', c.start || '', c.end || ''].join('|');
+  }
+  function loadCourseStates() {
+    var raw = readStore(KEYS.courseStates, {});
+    return raw && typeof raw === 'object' && !(raw instanceof Array) ? raw : {};
+  }
+  function saveCourseState(key, patch) {
+    var states = loadCourseStates();
+    var cur = states[key] && typeof states[key] === 'object' ? states[key] : { status: 'todo', priority: 'medium' };
+    cur = { status: cur.status || 'todo', priority: cur.priority || 'medium' };
+    patch = patch || {};
+    if (['todo', 'doing', 'done'].indexOf(patch.status) >= 0) cur.status = patch.status;
+    if (['high', 'medium', 'low'].indexOf(patch.priority) >= 0) cur.priority = patch.priority;
+    states[key] = cur;
+    writeStore(KEYS.courseStates, states);
+    return cur;
+  }
+  function courseTone(name) {
+    var s = String(name == null ? '' : name).trim(), h = 0;
+    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h % 12;
+  }
+  // 已经上过：上课日期早于今天，或今天已下课
+  function courseIsPast(c, weekDays, now) {
+    now = now || new Date();
+    c = c || {};
+    var day = parseInt(c.day, 10) || 0;
+    if (day < 1 || day > 7) return false;
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var cdate;
+    if (weekDays && weekDays.length >= day && weekDays[day - 1]) {
+      var wd = weekDays[day - 1];
+      cdate = new Date(wd.getFullYear(), wd.getMonth(), wd.getDate());
+    } else {
+      cdate = addDays(today, day - 1 - weekdayIndex(today));
+    }
+    if (cdate.getTime() < today.getTime()) return true;
+    if (cdate.getTime() > today.getTime()) return false;
+    var end = minuteOf(c.end);
+    if (end == null) return false;
+    return end <= now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+  }
+  // 竖轴严格取「上课时间」设置里的节次：返回 [[开始分钟, 结束分钟], ...]，不画设置之外的时间
+  function gridPeriodMinutes(periodTimes) {
+    var source = periodTimes && periodTimes.length ? periodTimes : timetablePeriods(defaultTimetable());
+    var out = [];
+    (source || []).forEach(function (p) {
+      var a = p instanceof Array ? p[0] : (p && p.start), b = p instanceof Array ? p[1] : (p && p.end);
+      var s = minuteOf(a), e = minuteOf(b);
+      if (s != null && e != null && e > s) out.push([s, e]);
+    });
+    if (!out.length) {
+      timetablePeriods(defaultTimetable()).forEach(function (p) {
+        var s = minuteOf(p[0]), e = minuteOf(p[1]);
+        if (s != null && e != null && e > s) out.push([s, e]);
+      });
+    }
+    return out;
+  }
+  function courseGridHtml(courses, weekDays, emptyNote, now, periodTimes) {
+    courses = courses || [];
+    now = now || new Date();
+    var periods = gridPeriodMinutes(periodTimes);
+    var rowCount = periods.length;
+    var todayIdx = null, i, d;
+    if (weekDays && weekDays.length) {
+      for (i = 0; i < weekDays.length && i < 7; i++) {
+        var wd = weekDays[i];
+        if (wd && wd.getFullYear() === now.getFullYear() && wd.getMonth() === now.getMonth() && wd.getDate() === now.getDate()) { todayIdx = i; break; }
+      }
+    } else {
+      todayIdx = weekdayIndex(now);
+    }
+    var slots = '';
+    for (var r = 0; r < rowCount; r++) slots += '<div class="cg-slot"></div>';
+    var cols = '';
+    for (var day = 1; day <= 7; day++) {
+      var blocks = '';
+      courses.forEach(function (c) {
+        if (parseInt(c.day, 10) !== day) return;
+        var cs = minuteOf(c.start), ce = minuteOf(c.end);
+        if (cs == null || ce == null || ce <= cs) return;
+        // 找到与课程时间重叠的节次范围：从第一节到最后節，区块整格覆盖这些行
+        var first = -1, last = -1;
+        for (var pi = 0; pi < rowCount; pi++) {
+          if (periods[pi][0] < ce && periods[pi][1] > cs) { if (first < 0) first = pi; last = pi; }
+        }
+        if (first < 0 || last < first) return;
+        var span = last - first + 1;
+        var tone = courseTone(c.name), past = courseIsPast(c, weekDays, now);
+        var periodLabel = span === 1 ? ('第' + (first + 1) + '节') : ('第' + (first + 1) + '-' + (last + 1) + '节');
+        var info = periodLabel + ' · ' + c.name + ' · ' + c.start + '–' + c.end + (c.room ? ' · ' + c.room : '') + (c.weeks ? ' · ' + c.weeks : '') + (past ? ' · 已上' : '');
+        blocks += '<div class="cg-block tone-' + tone + (past ? ' is-past' : '') + '" style="top:calc(var(--cg-row) * ' + first + ' + 2px);height:calc(var(--cg-row) * ' + span + ' - 4px)" data-period-start="' + (first + 1) + '" data-period-end="' + (last + 1) + '" title="' + esc(info) + '">' +
+          '<strong>' + esc(c.name) + '</strong>' + (c.room ? '<span class="cg-room">' + esc(c.room) + '</span>' : '') +
+          (c.weeks ? '<span class="cg-weeks">' + esc(c.weeks) + '</span>' : '') + '<span class="cg-time-tag">' + esc(c.start) + '–' + esc(c.end) + '</span></div>';
+      });
+      cols += '<div class="cg-col' + (todayIdx === day - 1 ? ' is-today' : '') + '" data-day="' + day + '">' + slots + blocks + '</div>';
+    }
+    var heads = '', times = '';
+    for (d = 0; d < 7; d++) {
+      var dtag = '';
+      if (weekDays && weekDays[d]) dtag = '<small class="cg-date">' + (weekDays[d].getMonth() + 1) + '/' + weekDays[d].getDate() + '</small>';
+      var isToday = todayIdx === d;
+      heads += '<div class="cg-head' + (isToday ? ' is-today' : '') + '">' + COURSE_DAY_LABELS[d] + (isToday ? '<span class="cg-today-tag">今天</span>' : '') + dtag + '</div>';
+    }
+    for (var pidx = 0; pidx < rowCount; pidx++) {
+      var sTxt = clockText(periods[pidx][0]), eTxt = clockText(periods[pidx][1]);
+      times += '<div class="cg-period-time" title="第' + (pidx + 1) + '节 ' + sTxt + '–' + eTxt + '">' +
+        '<b class="cg-period-no">第' + (pidx + 1) + '节</b>' +
+        '<span class="cg-period-clock">' + sTxt + '</span><span class="cg-period-clock">' + eTxt + '</span></div>';
+    }
+    return '<div class="cg-wrap"><div class="cg" role="img" aria-label="课程总览：横轴星期，竖轴节次（按上课时间设置）">' +
+      '<div class="cg-headrow"><div class="cg-corner">节次</div>' + heads + '</div>' +
+      '<div class="cg-body"><div class="cg-times" aria-hidden="true">' + times + '</div><div class="cg-cols">' + cols + '</div></div>' +
+      '</div></div>';
+  }
+  // 移动端课表比屏幕宽：渲染后把当前星期列滚到可见区域中间，打开课程页就能看到今天
+  function scrollCourseToday() {
+    var wrap = document.querySelector('.cg-wrap'), col = wrap && wrap.querySelector('.cg-col.is-today');
+    if (!wrap || !col) return;
+    var cr = col.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    var max = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+    var left = wrap.scrollLeft + (cr.left - wr.left) - (wrap.clientWidth - cr.width) / 2;
+    wrap.scrollLeft = Math.max(0, Math.min(max, left));
+  }
+  function semesterOptionsHtml(store, currentId) {
+    return store.list.map(function (s) {
+      return '<option value="' + esc(s.id) + '"' + (s.id === currentId ? ' selected' : '') + '>' + esc(s.name) + '（第 1 周 ' + esc(s.startDate) + '）</option>';
+    }).join('');
+  }
+  function courseFetchHtml() {
+    var sem = currentSemester();
+    var html = '<div class="sec-head"><h2>课程表抓取</h2></div>';
+    html += '<div class="card course-box">' +
+      '<input id="course-url" type="url" inputmode="url" autocomplete="off" placeholder="课程表网址，例如 https://jw.example.edu.cn/kebiao" aria-label="课程表网址" value="' + esc(state.courseUrl || '') + '">' +
+      '<div class="btn-row"><button class="btn primary" type="button" data-action="course-fetch">AI 抓取课程表</button>' +
+      (window.AndroidBridge && window.AndroidBridge.openCourseLogin ? '<button class="btn" type="button" data-action="course-open-login">打开网页登录并抓取</button>' : '') + '</div>' +
+      '<textarea id="course-text" placeholder="粘贴课表文字或网页源代码（登录教务系统后复制），例如：&#10;周一 第1-2节 高等数学 教A-201 1-16周&#10;周三 10:00-11:40 大学英语 B203 1-8周" aria-label="课程表文本">' + esc(state.courseText || '') + '</textarea>' +
+      '<div class="btn-row"><button class="btn" type="button" data-action="course-parse-text">从文本提取</button></div></div>';
+    if (state.courseBusy) html += '<p class="course-hint" role="status">' + esc(state.courseBusy) + '</p>';
+    var prev = state.coursePreview;
+    if (prev && prev.courses && prev.courses.length) {
+      html += '<div class="course-preview"><div class="sec-head"><h2>待导入的课程</h2><small>' + prev.courses.length + ' 节</small></div>' +
+        prev.courses.map(function (c) {
+          return '<div class="course-row"><span class="course-day">' + COURSE_DAY_LABELS[c.day - 1] + '</span><span class="course-time">' + esc(c.start) + '–' + esc(c.end) + '</span><strong class="course-name">' + esc(c.name) + '</strong><span class="course-room">' + esc(c.room || '教室未注明') + '</span></div>';
+        }).join('') +
+        '<div class="field"><label for="course-import-sem">导入到学期</label><select id="course-import-sem">' +
+        semesterOptionsHtml(loadSemesters(), sem.id) + '</select></div>' +
+        '<div class="btn-row"><button class="btn primary" type="button" data-action="course-import">导入课程（' + prev.courses.length + ' 节）</button><button class="btn" type="button" data-action="course-discard">放弃</button></div></div>';
+    }
+    var count = semesterCourses(sem.id).length;
+    if (count) {
+      html += '<div class="btn-row"><button class="btn small" type="button" data-action="course-clear">清空当前学期课程（' + count + ' 节）</button></div>';
+    }
+    return html;
+  }
+  function syncTimetableDraftFromDom() {
+    var d = state.timetableDraft;
+    var root = document.getElementById('ttSettings');
+    if (!d || !root) return;
+    var nameEl = root.querySelector('[data-tt-field="name"]');
+    if (nameEl) d.name = String(nameEl.value || '').trim().slice(0, 24);
+    var cmEl = root.querySelector('[data-tt-field="class_minutes"]');
+    if (cmEl) d.class_minutes = Number(cmEl.value);
+    var bmEl = root.querySelector('[data-tt-field="break_minutes"]');
+    if (bmEl) d.break_minutes = Number(bmEl.value);
+    $$('[data-tt-period="1"]', root).forEach(function (el) {
+      var si = parseInt(el.getAttribute('data-tt-si'), 10), pi = parseInt(el.getAttribute('data-tt-pi'), 10);
+      var sec = d.sections[si];
+      if (!sec || !sec.periods[pi]) return;
+      var which = el.getAttribute('data-tt-which') === 'end' ? 'end' : 'start';
+      var val = String(el.value || '').slice(0, 5);
+      if (val) sec.periods[pi][which] = val;
+      if (pi === 0 && which === 'start') sec.start = sec.periods[pi].start;
+    });
+  }
+  function renderTimetableSettings() {
+    var d = state.timetableDraft || loadTimetable();
+    var html = '<div id="ttSettings">';
+    html += '<div class="course-head tt-head"><div class="course-head-row"><h1>时间表设置</h1>' +
+      '<button class="btn small" type="button" data-action="timetable-back">返回课程表</button></div>' +
+      '<div class="course-weekline">设置每节课上下课时间；抓取或解析只写「第 N 节」的课表时按这份时间表换算</div></div>';
+    if (state.timetableErrors && state.timetableErrors.length) {
+      html += '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
+        state.timetableErrors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+    }
+    html += '<div class="tt-card tt-basic">' +
+      '<div class="field"><label for="tt-name">时间表名称</label><input id="tt-name" data-tt-field="name" type="text" maxlength="24" value="' + esc(d.name) + '"></div>' +
+      '<div class="tt-duration-line"><span>每节课上课时长</span><span class="tt-num"><input data-tt-field="class_minutes" type="number" min="10" max="180" step="5" value="' + esc(d.class_minutes) + '" inputmode="numeric" aria-label="每节课上课时长（分钟）"><em>min</em></span></div>' +
+      '<div class="tt-duration-line"><span>课间休息时长</span><span class="tt-num"><input data-tt-field="break_minutes" type="number" min="0" max="60" step="5" value="' + esc(d.break_minutes) + '" inputmode="numeric" aria-label="课间休息时长（分钟）"><em>min</em></span></div>' +
+      '<button class="btn small tt-regen" type="button" data-action="timetable-regenerate">按当前时长重排各节时间</button>' +
+      '</div>';
+    var periodNo = 0;
+    (d.sections || []).forEach(function (sec, si) {
+      var count = (sec.periods || []).length;
+      html += '<div class="tt-card tt-section-card">' +
+        '<div class="tt-sec-head"><div class="tt-sec-title"><i class="tt-dot tt-dot-' + esc(sec.key) + '"></i><strong>' + esc(sec.label) + '课程节数</strong></div>' +
+        '<div class="tt-stepper"><button class="tt-step" type="button" data-action="tt-count-dec" data-si="' + si + '" aria-label="减少' + esc(sec.label) + '课程节数">−</button>' +
+        '<span>' + count + '</span>' +
+        '<button class="tt-step" type="button" data-action="tt-count-inc" data-si="' + si + '" aria-label="增加' + esc(sec.label) + '课程节数">＋</button></div></div>';
+      if (!count) html += '<p class="course-hint tt-empty">这一段没有课。</p>';
+      (sec.periods || []).forEach(function (p, pi) {
+        periodNo += 1;
+        html += '<div class="tt-period-row"><span class="tt-period-name">第 ' + periodNo + ' 节课</span>' +
+          '<input type="time" data-tt-period="1" data-tt-si="' + si + '" data-tt-pi="' + pi + '" data-tt-which="start" value="' + esc(p.start) + '" aria-label="第 ' + periodNo + ' 节上课时间">' +
+          '<span class="tt-dash">–</span>' +
+          '<input type="time" data-tt-period="1" data-tt-si="' + si + '" data-tt-pi="' + pi + '" data-tt-which="end" value="' + esc(p.end) + '" aria-label="第 ' + periodNo + ' 节下课时间">' +
+          '</div>';
+      });
+      html += '</div>';
+    });
+    html += '<div class="btn-row tt-actions"><button class="btn primary" type="button" data-action="timetable-save">保存时间表</button>' +
+      '<button class="btn" type="button" data-action="timetable-back">取消</button></div>';
+    html += '</div>';
+    return html;
+  }
+
+  function openSemesterModal(confirmDelete) {
+    var store = loadSemesters(), sem = currentSemester();
+    if (confirmDelete) {
+      var cnt = semesterCourses(sem.id).length;
+      openModal('<h3>删除学期「' + esc(sem.name) + '」？</h3><div class="sheet-sub">将同时删除该学期名下的 ' + cnt + ' 节课程，不可撤销；若删除后没有学期会自动创建一个「当前学期」。</div><div class="btn-row"><button class="btn danger" type="button" data-action="confirm-semester-delete">确认删除</button><button class="btn" type="button" data-action="semester-delete-cancel">取消</button></div>');
+      return;
+    }
+    var html = '<div class="sheet-head"><h3>学期管理</h3><button class="sheet-close" type="button" data-action="close-modal">关闭</button></div>';
+    html += '<form id="semester-switch-form" class="form-stack sem-block">' +
+      '<div class="field"><label for="semester-select">切换学期</label><select id="semester-select">' + semesterOptionsHtml(store, sem.id) + '</select></div>' +
+      '<button class="btn" type="submit">切换到所选学期</button></form>';
+    html += '<form id="semester-new-form" class="form-stack sem-block">' +
+      '<h4>新建学期</h4>' +
+      '<div class="field"><label for="sem-name">学期名称</label><input id="sem-name" type="text" maxlength="20" placeholder="例如：2026-2027 第一学期" value=""></div>' +
+      '<div class="field"><label for="sem-start">第一周周一</label><input id="sem-start" type="date" value="' + defaultSemesterStart() + '"></div>' +
+      '<button class="btn" type="submit">创建并切换</button></form>';
+    html += '<form id="semester-edit-form" class="form-stack sem-block">' +
+      '<h4>编辑当前学期</h4>' +
+      '<div class="field"><label for="sem-edit-name">学期名称</label><input id="sem-edit-name" type="text" maxlength="20" value="' + esc(sem.name) + '"></div>' +
+      '<div class="field"><label for="sem-edit-start">第一周周一</label><input id="sem-edit-start" type="date" value="' + esc(String(sem.startDate || '').slice(0, 10)) + '"></div>' +
+      '<button class="btn" type="submit">保存修改</button></form>';
+    html += '<div class="sem-block sem-danger"><button class="btn small danger" type="button" data-action="semester-delete">删除当前学期</button></div>';
+    openModal(html);
+  }
+  function renderCourses() {
+    var sem = currentSemester(), now = new Date();
+    var all = semesterCourses(sem.id);
+    var info = weekInfo(sem.startDate, now);
+    var currentWeek = Math.max(1, parseInt(info.week, 10) || 1);
+    var weekMax = COURSE_WEEK_MAX;
+    all.forEach(function (c) { var we = parseInt(c.week_end, 10) || 16; if (we > weekMax) weekMax = we; });
+    if (currentWeek > weekMax) weekMax = currentWeek;
+    var selectedWeek = state.courseWeek == null ? currentWeek : (parseInt(state.courseWeek, 10) || currentWeek);
+    selectedWeek = Math.max(1, Math.min(weekMax, selectedWeek));
+    var weekDays = weekDaysFor(sem.startDate, selectedWeek);
+    var selectedCourses = coursesForWeek(all, selectedWeek);
+    var currentCount = coursesForWeek(all, currentWeek).length;
+    var range = weekDays.length ? (weekDays[0].getMonth() + 1) + '/' + weekDays[0].getDate() + '–' + (weekDays[6].getMonth() + 1) + '/' + weekDays[6].getDate() : '';
+    var html = '<div class="course-head course-head-slim">' +
+      '<span class="course-weekname">' + esc(sem.name) + '</span><span class="course-weekdot">·</span>' +
+      '<span class="course-weekno">第 ' + selectedWeek + ' 周</span>' +
+      (range ? '<span class="course-weekdot">·</span><span class="course-weekrange">' + range + '</span>' : '') +
+      (selectedWeek === currentWeek ? '<span class="course-now-tag">本周</span>' : '') +
+      '<button class="btn small course-settings-btn" type="button" data-action="course-settings">设置</button></div>';
+    var opts = '';
+    for (var w = 1; w <= weekMax; w++) opts += '<option value="' + w + '"' + (w === selectedWeek ? ' selected' : '') + '>第 ' + w + ' 周</option>';
+    html += '<div class="course-weekbar">' +
+      '<button class="btn small wk-step" type="button" data-action="course-week-prev" aria-label="上一周"' + (selectedWeek <= 1 ? ' disabled' : '') + '>‹</button>' +
+      '<select id="course-week-select" class="course-week-select" aria-label="选择周次">' + opts + '</select>' +
+      '<button class="btn small wk-step" type="button" data-action="course-week-next" aria-label="下一周"' + (selectedWeek >= weekMax ? ' disabled' : '') + '>›</button>' +
+      (selectedWeek !== currentWeek ? '<button class="btn small wk-today" type="button" data-action="course-week-today">回到本周</button>' : '') +
+      '</div>';
+    html += '</div>';
+    html += courseGridHtml(selectedCourses, weekDays, '', now, timetablePeriods(loadTimetable()));
+    return html;
+  }
+
+  // ------------------------------------------------------------------ 原生桥接与 AI 调用
+
+  window.__nativeCoursePageHtml = function (html) {
+    var src = String(html || '');
+    if (!src) { toast('当前页面没有读取到内容，请重试。', 'warning'); return; }
+    state.courseInputLabel = '登录后的课表页';
+    state.courseBusy = '正在用 AI 识别当前页课程…';
+    state.coursePreview = null;
+    render();
+    extractCoursesFromText(src).then(function (res) {
+      state.courseBusy = '';
+      if (res.courses && res.courses.length) {
+        state.coursePreview = res;
+        toast(res.message || '已从课表页识别到课程，请核对后导入。', 'info');
+      } else toast(res.message || '没有从当前页识别到课程。', 'warning');
+      render();
+    }).catch(function () {
+      state.courseBusy = '';
+      toast('识别当前页课程失败，请稍后重试。', 'warning');
+      render();
+    });
+  };
+  window.__nativeHttpResult = function (id, payload) {
+    var entry = pendingReqs[id];
+    if (!entry) return;
+    delete pendingReqs[id];
+    clearTimeout(entry.timer);
+    var res;
+    try { res = JSON.parse(payload); } catch (e) { res = { ok: false, status: 0, error: 'bad_payload' }; }
+    entry.resolve(res);
+  };
+  function postJson(url, headers, body, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      timeoutMs = timeoutMs || 20000;
+      if (window.AndroidBridge && window.AndroidBridge.postJson) {
+        var id = 'r' + (++reqSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          if (pendingReqs[id]) { delete pendingReqs[id]; reject('timeout'); }
+        }, timeoutMs + 4000);
+        pendingReqs[id] = { resolve: resolve, reject: reject, timer: timer };
+        try {
+          window.AndroidBridge.postJson(id, url, JSON.stringify(headers || {}), JSON.stringify(body || {}), timeoutMs);
+        } catch (e) {
+          clearTimeout(timer); delete pendingReqs[id]; reject('bridge_error');
+        }
+        return;
+      }
+      if (typeof fetch === 'function') {
+        var timer2 = setTimeout(function () { reject('timeout'); }, timeoutMs + 2000);
+        fetch(url, { method: 'POST', headers: headers || {}, body: JSON.stringify(body || {}) })
+          .then(function (r) { return r.text().then(function (t) { clearTimeout(timer2); resolve({ ok: r.ok, status: r.status, body: t }); }); })
+          .catch(function () { clearTimeout(timer2); reject('network'); });
+        return;
+      }
+      reject('no_transport');
+    });
+  }
+  function extractJson(text) {
+    if (text && typeof text === 'object') return text;
+    var s = String(text == null ? '' : text).trim();
+    if (!s) throw 'bad_json';
+    try { return JSON.parse(s); } catch (e1) {}
+    var fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(s);
+    if (fence) { try { return JSON.parse(fence[1]); } catch (e2) {} }
+    var start = s.indexOf('{'), end = s.lastIndexOf('}');
+    if (start >= 0 && end > start) { try { return JSON.parse(s.slice(start, end + 1)); } catch (e3) {} }
+    throw 'bad_json';
+  }
+  function fallbackInfo(code) {
+    if (code === 'missing_key') return ['missing_key', '未配置 DeepSeek Key，无法调用大模型。'];
+    if (code === 'bad_json' || code === 'bad_response') return ['bad_response', 'AI 返回格式异常，无法使用。'];
+    if (code === 'auth_failed') return ['api_error', 'AI Key 无效或没有权限（401/403），请检查 Key。'];
+    if (code === 'endpoint_not_found') return ['api_error', '接口地址或模型名不可用（404），请检查 Base URL 与模型名。'];
+    if (code === 'bad_request') return ['api_error', '接口拒绝了请求（400/422），请检查模型名与接口地址。'];
+    if (code === 'rate_limited') return ['api_error', 'AI 接口限流或余额不足（429），请稍后再试。'];
+    if (code === 'timeout') return ['api_error', 'AI 请求超时，请检查网络或把超时调大。'];
+    return ['api_error', 'AI 服务暂时不可用（超时、网络或接口异常）。'];
+  }
+  function aiChat(system, user, maxTokens) {
+    var s = getSettings();
+    if (!deepseekEnabled()) return Promise.reject('missing_key');
+    var url = s.base + '/chat/completions';
+    function attempt(useFormat) {
+      var body = { model: s.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: 0.2, max_tokens: maxTokens };
+      if (useFormat) body.response_format = { type: 'json_object' };
+      return postJson(url, { 'Authorization': 'Bearer ' + s.deepseekKey, 'Content-Type': 'application/json; charset=utf-8' }, body, s.timeoutMs)
+        .then(function (res) {
+          if (!res || !res.ok) {
+            var status = res ? res.status : 0;
+            if (useFormat && (status === 400 || status === 404 || status === 422)) return attempt(false);
+            if (status === 401 || status === 403) throw 'auth_failed';
+            if (status === 404) throw 'endpoint_not_found';
+            if (status === 400 || status === 422) throw 'bad_request';
+            if (status === 429) throw 'rate_limited';
+            throw 'api_error';
+          }
+          var data;
+          try { data = JSON.parse(res.body || '{}'); } catch (e) { throw 'bad_response'; }
+          var content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+          if (content && typeof content !== 'string') content = JSON.stringify(content);
+          return extractJson(content);
+        });
+    }
+    return attempt(true);
+  }
+
+  function horizonPayload(slots, now, horizonDays) {
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var todayMinute = now.getHours() * 60 + now.getMinutes();
+    var days = [];
+    for (var i = 0; i < horizonDays; i++) {
+      var day = addDays(today, i);
+      var wd = weekdayIndex(day);
+      var windows = [];
+      (slots || []).forEach(function (s) {
+        if (parseInt(s.weekday, 10) !== wd) return;
+        var st = minuteOf(s.start), en = minuteOf(s.end);
+        if (st === null || en === null || en - st < 20) return;
+        if (i === 0) { st = Math.max(st, Math.ceil(todayMinute / 5) * 5); if (en - st < 15) return; }
+        windows.push({ start: clockText(st), end: clockText(en) });
+      });
+      if (windows.length) {
+        windows.sort(function (a, b) { return a.start < b.start ? -1 : 1; });
+        days.push({ date: dateKey(day), weekday: WEEKDAYS[wd], windows: windows });
+      }
+    }
+    return days;
+  }
+  function parsePlanPayload(payload, tasks, slots, now, horizonDays, studyMin, restMin, busyByDate) {
+    var rhythm = normalizeRhythm(studyMin, restMin);
+    var data = payload, entries = null, summary = '';
+    if (data && typeof data === 'object' && !(data instanceof Array)) {
+      var keys = ['blocks', 'plan', 'schedule', 'items'];
+      for (var ki = 0; ki < keys.length; ki++) { if (data[keys[ki]] instanceof Array) { entries = data[keys[ki]]; break; } }
+      if (typeof data.summary === 'string') summary = truncate(data.summary, 60);
+    } else if (data instanceof Array) entries = data;
+    if (!(entries instanceof Array)) throw 'bad_response';
+
+    var taskMap = {};
+    (tasks || []).forEach(function (t) { taskMap[String(t.id)] = t; });
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var validDays = {};
+    for (var i = 0; i < horizonDays; i++) validDays[dateKey(addDays(today, i))] = true;
+    var slotWindows = {};
+    (slots || []).forEach(function (s) {
+      var wd = parseInt(s.weekday, 10);
+      var st = minuteOf(s.start), en = minuteOf(s.end);
+      if (wd >= 0 && wd <= 6 && st !== null && en !== null && en - st >= 20) (slotWindows[wd] = slotWindows[wd] || []).push([st, en]);
+    });
+
+    var accepted = [], allocated = {};
+    for (var e = 0; e < entries.length && accepted.length < 80; e++) {
+      var entry = entries[e];
+      if (!entry || typeof entry !== 'object') continue;
+      var tid = entry.task_id != null ? entry.task_id : entry.id;
+      var task = taskMap[String(tid)];
+      if (!task) continue;
+      var dayText = String(entry.date || '').trim();
+      if (!validDays[dayText]) continue;
+      var startText = clockTextOrEmpty(entry.start), endText = clockTextOrEmpty(entry.end);
+      var st2 = minuteOf(startText), en2 = minuteOf(endText);
+      if (st2 === null || en2 === null || en2 <= st2) continue;
+      var dur = en2 - st2;
+      var psT = minuteOf(task.start), peT = minuteOf(task.end), hasPeriodT = psT != null && peT != null && peT > psT;
+      var maxDurT = hasPeriodT ? rhythm.study : Math.max(90, rhythm.study);
+      if (dur < MIN_BLOCK || dur > maxDurT) continue;
+      var dp = dayText.split('-');
+      var dayDate = new Date(parseInt(dp[0], 10), parseInt(dp[1], 10) - 1, parseInt(dp[2], 10));
+      var wd2 = weekdayIndex(dayDate);
+      var inside = false;
+      if (hasPeriodT) {
+        // 时间段任务只排在自己的计划时间段内（截止日当天）；时间段的长度包含休息
+        var tdl = parseDT(task.deadline);
+        inside = !!(tdl && dateKey(tdl) === dayText && st2 >= psT && en2 <= peT);
+      } else {
+        (slotWindows[wd2] || []).forEach(function (wnd) { if (st2 >= wnd[0] && en2 <= wnd[1]) inside = true; });
+      }
+      if (!inside) continue;
+      // 固定课程时间不能排入任何学习块（包括时间段任务）
+      var busyDay = busyByDate && busyByDate[dayText] ? busyByDate[dayText] : [];
+      var hitsBusy = false;
+      for (var cb = 0; cb < busyDay.length; cb++) {
+        if (busyDay[cb][0] < en2 && st2 < busyDay[cb][1]) { hitsBusy = true; break; }
+      }
+      if (hitsBusy) continue;
+      if (at(dayDate, st2) < now.getTime() - 5 * 60000) continue;
+      var dlBudget = parseDT(task.deadline);
+      var busyBudget = dlBudget && busyByDate ? (busyByDate[dateKey(dlBudget)] || []) : [];
+      var budget = taskStudyTarget(task, rhythm.study, rhythm.rest, busyBudget);
+      var used = allocated[String(tid)] || 0;
+      if (used + dur > budget + 5) continue;
+      var conflict = false;
+      for (var a = 0; a < accepted.length; a++) {
+        var b = accepted[a];
+        if (b.date === dayText && st2 < b._end && b._start < en2) { conflict = true; break; }
+      }
+      if (conflict) continue;
+      if (hasPeriodT && rhythm.rest > 0) {
+        // 同一任务在计划时间段内的相邻学习块之间必须留出休息；不满足就丢弃这一块
+        var gapBad = false;
+        for (var ga = 0; ga < accepted.length; ga++) {
+          var gb = accepted[ga];
+          if (gb.taskId !== task.id || gb.date !== dayText) continue;
+          var gap = st2 >= gb._end ? (st2 - gb._end) : (en2 <= gb._start ? (gb._start - en2) : 0);
+          if (gap < rhythm.rest) { gapBad = true; break; }
+        }
+        if (gapBad) continue;
+      }
+      var reason = truncate(entry.reason || 'AI 安排', 30) || 'AI 安排';
+      allocated[String(tid)] = used + dur;
+      accepted.push({
+        taskId: task.id, title: task.title, subject: task.subject || '', kind: task.kind || 'homework',
+        priority: task.priority || 'medium', date: dayText, start: startText, end: endText, minutes: dur, reason: reason,
+        _start: st2, _end: en2
+      });
+    }
+    if (!accepted.length) throw 'bad_response';
+    accepted.sort(function (a, b) { return a.date === b.date ? (a._start - b._start) : (a.date < b.date ? -1 : 1); });
+    var blocks = accepted.map(function (b) {
+      return { taskId: b.taskId, title: b.title, subject: b.subject, kind: b.kind, priority: b.priority, date: b.date, start: b.start, end: b.end, minutes: b.minutes, reason: b.reason };
+    });
+    return { blocks: blocks, summary: summary };
+  }
+  function clockTextOrEmpty(value) {
+    var m = minuteOf(value);
+    return m === null ? '' : clockText(m);
+  }
+  function planWarnings(blocks, tasks, now, studyMin, restMin, busyByDate) {
+    var scheduled = {}, warnings = [];
+    blocks.forEach(function (b) { scheduled[String(b.taskId)] = (scheduled[String(b.taskId)] || 0) + b.minutes; });
+    (tasks || []).forEach(function (t) {
+      // 时间段任务含休息、且要避开课程：需要排入的学习总时长按节奏容量（扣除课程占用）计算
+      var dl = parseDT(t.deadline);
+      var busyNeed = dl && busyByDate ? (busyByDate[dateKey(dl)] || []) : [];
+      var need = taskStudyTarget(t, studyMin != null ? studyMin : DEFAULT_STUDY, restMin != null ? restMin : DEFAULT_REST, busyNeed);
+      var got = scheduled[String(t.id)] || 0, title = t.title || '';
+      if (got >= need) return;
+      if (dl && dl.getTime() <= now.getTime()) warnings.push('「' + title + '」已过截止时间，未排入计划；请先处理或调整截止时间。');
+      else if (got > 0) warnings.push('「' + title + '」已排 ' + got + ' 分钟，还差 ' + (need - got) + ' 分钟未排入（AI 排程未覆盖完整）。');
+      else warnings.push('「' + title + '」未被 AI 排入计划，可重新排程或检查可支配时段是否足够。');
+    });
+    return warnings;
+  }
+
+  function aiPlanSchedule(tasks, slots, now, horizonDays, studyMin, restMin, courses, semesterStart) {
+    var started = Date.now();
+    var rhythm = normalizeRhythm(studyMin, restMin);
+    var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var busyMap = courseBusyByDate(courses, semesterStart, today0, addDays(today0, Math.max(1, parseInt(horizonDays, 10) || HORIZON_DAYS) - 1));
+    function ruleFallback(code, message) {
+      var r = buildRulePlan(tasks, slots, now, horizonDays, rhythm.study, rhythm.rest, courses, semesterStart);
+      r.fallbackReason = code; r.fallbackMessage = message; r.elapsed = (Date.now() - started) / 1000;
+      r.studyMinutes = rhythm.study; r.restMinutes = rhythm.rest;
+      return r;
+    }
+    var active = (tasks || []).filter(function (t) { return t.status !== 'done'; });
+    if (!active.length) {
+      return Promise.resolve({
+        mode: 'empty', horizonDays: horizonDays, blocks: [], warnings: ['没有未完成的任务，无需排程。'], summary: '',
+        scheduledMinutes: 0, scheduledTasks: 0, pendingTasks: 0, fallbackReason: 'no_tasks', fallbackMessage: '没有未完成的任务。',
+        studyMinutes: rhythm.study, restMinutes: rhythm.rest, elapsed: 0
+      });
+    }
+    // 任务带有计划时间段（start–end）时，即使还没设置「每周空闲时间」也能按时间段排程
+    var hasPeriod = active.some(function (t) { var s = minuteOf(t.start), e = minuteOf(t.end); return s != null && e != null && e > s; });
+    if ((!slots || !slots.length) && !hasPeriod) return Promise.resolve(ruleFallback('no_slots', '还没有可支配时段，先添加每周可用的学习时间。'));
+    if (!deepseekEnabled()) return Promise.resolve(ruleFallback('missing_key', '未配置 DeepSeek Key。'));
+
+    var hp = horizonPayload(slots, now, horizonDays);
+    if (!hp.length && !hasPeriod) return Promise.resolve(ruleFallback('no_slots', '未来几天没有可用的可支配时段。'));
+    if (Object.keys(busyMap).length) {
+      // 可支配窗口先扣掉课程占用再交给模型，课程时间绝不能再排学习块
+      var trimmed = [];
+      hp.forEach(function (d) {
+        var b = busyMap[d.date] || [];
+        if (!b.length) { trimmed.push(d); return; }
+        var wins = [];
+        (d.windows || []).forEach(function (wnd) {
+          subtractBusyIntervals(wnd.start, wnd.end, b).forEach(function (seg) { wins.push({ start: clockText(seg[0]), end: clockText(seg[1]) }); });
+        });
+        if (wins.length) trimmed.push({ date: d.date, weekday: d.weekday, windows: wins });
+      });
+      hp = trimmed;
+    }
+    var busyList = [];
+    Object.keys(busyMap).sort().forEach(function (k) {
+      busyMap[k].forEach(function (b) { busyList.push({ date: k, start: clockText(b[0]), end: clockText(b[1]), name: b[2] || '课程' }); });
+    });
+    var user = '请为以下任务排程：\n' + JSON.stringify({
+      now: fmtDT(now), horizon_days: horizonDays, study_minutes: rhythm.study, rest_minutes: rhythm.rest, available: hp, courses: busyList,
+      tasks: active.map(function (t) {
+        var ps = minuteOf(t.start), pe = minuteOf(t.end), hp = ps != null && pe != null && pe > ps;
+        var dlT = parseDT(t.deadline);
+        var busyT = dlT ? busyForDate(busyMap, dlT, courses, semesterStart) : [];
+        return { task_id: t.id, title: t.title, subject: t.subject, kind: t.kind, priority: t.priority,
+          minutes: hp ? (pe - ps) : parseInt(t.minutes, 10) || 0,
+          target_study_minutes: taskStudyTarget(t, rhythm.study, rhythm.rest, busyT), period_includes_rest: !!hp,
+          deadline: t.deadline, start: t.start || null, end: t.end || null };
+      })
+    });
+    return aiChat(planPrompt(rhythm.study, rhythm.rest), user, 2600).then(function (payload) {
+      var parsed = parsePlanPayload(payload, active, slots, now, horizonDays, rhythm.study, rhythm.rest, busyMap);
+      var blocks = parsed.blocks;
+      return {
+        mode: 'ai', horizonDays: horizonDays, blocks: blocks, warnings: planWarnings(blocks, active, now, rhythm.study, rhythm.rest, busyMap),
+        summary: parsed.summary, scheduledMinutes: blocks.reduce(function (n, b) { return n + b.minutes; }, 0),
+        scheduledTasks: Object.keys(blocks.reduce(function (m, b) { m[b.taskId] = 1; return m; }, {})).length,
+        pendingTasks: 0, fallbackReason: '', fallbackMessage: '', studyMinutes: rhythm.study, restMinutes: rhythm.rest,
+        elapsed: (Date.now() - started) / 1000
+      };
+    }).catch(function (code) {
+      var info = fallbackInfo(code);
+      return ruleFallback(info[0], info[1]);
+    });
+  }
+
+  function parseTaskTextPayload(payload, now) {
+    var data = payload;
+    if (data && typeof data === 'object' && data.task && typeof data.task === 'object') data = data.task;
+    if (!data || typeof data !== 'object') throw 'bad_response';
+    var title = truncate(data.title, 40);
+    if (title.length < 2) throw 'bad_response';
+    var subject = SUBJECTS.indexOf(data.subject) >= 0 ? data.subject : '其他';
+    var kind = KINDS.indexOf(String(data.kind || '').toLowerCase()) >= 0 ? String(data.kind).toLowerCase() : 'homework';
+    var priority = PRIORITIES.indexOf(String(data.priority || '').toLowerCase()) >= 0 ? String(data.priority).toLowerCase() : 'medium';
+    var minutes = Math.round(Number(data.minutes));
+    if (!isFinite(minutes) || minutes <= 0) minutes = 60;
+    minutes = Math.max(10, Math.min(480, Math.round(minutes / 5) * 5));
+    var deadline = parseDT(String(data.deadline || '').replace('T', ' '));
+    if (!deadline || deadline.getTime() <= now.getTime()) {
+      deadline = addDays(now, 1); deadline = new Date(deadline.getFullYear(), deadline.getMonth(), deadline.getDate(), 22, 0, 0, 0);
+    }
+    var out = { title: title, subject: subject, kind: kind, priority: priority, minutes: minutes, deadline: fmtDT(deadline) };
+    var startRaw = String(data.start || data.time_start || '').trim();
+    var endRaw = String(data.end || data.time_end || '').trim();
+    if (!(startRaw && endRaw)) {
+      var span = String(data.time_range || data.span || '').trim();
+      var mm = /(\d{1,2}):(\d{2})\s*(?:-|–|—|~|到|至)\s*(\d{1,2}):(\d{2})/.exec(span);
+      if (mm) { startRaw = mm[1] + ':' + mm[2]; endRaw = mm[3] + ':' + mm[4]; }
+    }
+    var sm = minuteOf(startRaw), em = minuteOf(endRaw);
+    if (sm != null && em != null && em > sm) {
+      out.start = clockText(sm); out.end = clockText(em);
+      // 以时间段为单位：任务时长恒等于时间段长度（end − start），不采信模型另填的 minutes
+      out.minutes = Math.max(10, Math.min(480, Math.round((em - sm) / 5) * 5));
+      // 截止时间缺省或不在时间段之后时，取该时间段的结束时刻
+      if (fmtDT(deadline).slice(11, 16) !== out.end) {
+        deadline = new Date(deadline.getFullYear(), deadline.getMonth(), deadline.getDate(), Math.floor(em / 60), em % 60, 0, 0);
+        out.deadline = fmtDT(deadline);
+      }
+    }
+    return out;
+  }
+  function parseTaskTextList(payload, now) {
+    var data = payload;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      var keys = ['tasks', 'items', 'plans', 'list'], picked = null;
+      for (var i = 0; i < keys.length; i++) {
+        if (Array.isArray(data[keys[i]])) { picked = data[keys[i]]; break; }
+      }
+      if (picked) data = picked;
+      else if (data.task && typeof data.task === 'object') data = [data.task];
+      else data = [data];
+    }
+    if (!Array.isArray(data)) throw 'bad_response';
+    var drafts = [];
+    for (var k = 0; k < data.length && drafts.length < MAX_TEXT_TASKS; k++) {
+      if (!data[k] || typeof data[k] !== 'object') continue;
+      try { drafts.push(parseTaskTextPayload(data[k], now)); } catch (e) { /* 无效条目直接跳过 */ }
+    }
+    if (!drafts.length) throw 'bad_response';
+    // 以时间段为单位：同一时间段若模型仍拆成多条，合并为一条（标题用「、」连接，超 40 字则保留原概括）
+    var mergedMap = {}, ordered = [];
+    drafts.forEach(function (d) {
+      var key = (d.start && d.end) ? (String(d.deadline || '').slice(0, 10) + '|' + d.start + '|' + d.end) : '';
+      if (key && mergedMap[key]) {
+        var base = mergedMap[key];
+        if (d.title && base.title.indexOf(d.title) < 0) {
+          var cand = base.title + '、' + d.title;
+          if (cand.length <= 40) base.title = cand;
+        }
+        return;
+      }
+      if (key) mergedMap[key] = d;
+      ordered.push(d);
+    });
+    return ordered;
+  }
+  function aiParseTaskText(text) {
+    var now = nowDT();
+    var src = String(text == null ? '' : text).trim();
+    if (src.length < 2) return Promise.resolve({ ok: false, mode: 'rule', message: '内容太短，请至少写 2 个字。' });
+    if (!deepseekEnabled()) {
+      var rd = ruleParseTasksText(src, now);
+      return Promise.resolve({ ok: true, mode: 'rule', drafts: rd, draft: rd[0], fallbackReason: 'missing_key', message: '未配置 DeepSeek Key，已用本地规则解析，请核对。' });
+    }
+    var user = '当前时间 now：' + fmtDT(now) + '（' + WEEKDAYS[weekdayIndex(now)] + '）\n口语描述：' + src;
+    return aiChat(TASK_TEXT_PROMPT, user, 1200).then(function (payload) {
+      var drafts = parseTaskTextList(payload, now);
+      return { ok: true, mode: 'ai', drafts: drafts, draft: drafts[0], message: '' };
+    }).catch(function (code) {
+      var info = fallbackInfo(code);
+      var drafts = ruleParseTasksText(src, now);
+      return { ok: true, mode: 'rule', drafts: drafts, draft: drafts[0], fallbackReason: info[0], message: info[1] + ' 已用本地规则解析，请核对。' };
+    });
+  }
+
+  // ------------------------------------------------------------------ 业务读写
+  // ------------------------------------------------------------------ AI 拆解大任务
+  // 与桌面端 core.template_breakdown 对齐：Python round() 为银行家舍入，这里显式模拟
+  function pyRound(x) {
+    var f = Math.floor(x), d = x - f;
+    if (d > 0.5) return f + 1;
+    if (d < 0.5) return f;
+    return f % 2 === 0 ? f : f + 1;
+  }
+  function templateBreakdown(minutes, kind) {
+    var total = parseInt(minutes, 10);
+    if (!isFinite(total)) total = 60;
+    total = Math.max(30, Math.min(480, total));
+    var ratios = BREAKDOWN_RATIOS[kind] || BREAKDOWN_RATIOS.homework;
+    var alloc = ratios.map(function (r) { return Math.max(10, pyRound(total * r[1] / 5) * 5); });
+    function sum(arr) { return arr.reduce(function (n, v) { return n + v; }, 0); }
+    while (sum(alloc) > total) {
+      var idx = 0;
+      for (var i = 1; i < alloc.length; i++) if (alloc[i] > alloc[idx]) idx = i;
+      if (alloc[idx] <= 10) break;
+      alloc[idx] -= Math.min(5, alloc[idx] - 10);
+    }
+    var diff = total - sum(alloc);
+    if (diff > 0) alloc[ratios.length > 1 ? 1 : 0] += diff;
+    return ratios.map(function (r, i) { return { title: r[0], minutes: alloc[i] }; });
+  }
+  function parseBreakdownResponse(payload, totalMinutes) {
+    var data = payload;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      var keys = ['subtasks', 'tasks', 'steps', 'items'];
+      for (var ki = 0; ki < keys.length; ki++) {
+        if (Array.isArray(data[keys[ki]])) { data = data[keys[ki]]; break; }
+      }
+    }
+    if (!Array.isArray(data)) throw 'bad_response';
+    var budget = Math.max(10, parseInt(totalMinutes, 10) || 60);
+    var results = [], seen = {}, used = 0;
+    for (var i = 0; i < data.length; i++) {
+      if (results.length >= 6) break;
+      var entry = data[i];
+      if (typeof entry === 'string') entry = { title: entry };
+      if (!entry || typeof entry !== 'object') continue;
+      var rawTitle = entry.title != null ? entry.title : entry.name;
+      var title = String(rawTitle == null ? '' : rawTitle).replace(/\s+/g, ' ').trim().slice(0, 30);
+      if (title.length < 3 || seen[title]) continue;
+      var rawMin = entry.minutes != null ? entry.minutes : entry.duration;
+      var mins = Math.round(Number(rawMin));
+      if (!isFinite(mins) || mins <= 0) mins = 20;
+      mins = Math.max(10, Math.min(240, Math.round(mins / 5) * 5));
+      if (used + mins > budget) mins = budget - used;
+      if (mins < 10) continue;
+      results.push({ title: title, minutes: mins });
+      seen[title] = true;
+      used += mins;
+    }
+    if (results.length < 2) throw 'bad_response';
+    return results;
+  }
+  function aiBreakdown(goal, minutes, kind) {
+    var total = Math.max(10, Math.min(480, parseInt(minutes, 10) || 60));
+    var taskTitle = String(goal || '').trim() || '学习任务';
+    if (deepseekEnabled()) {
+      return aiChat(BREAKDOWN_SYSTEM_PROMPT, JSON.stringify({ title: taskTitle, kind: kind, total_minutes: total }), 500)
+        .then(function (payload) {
+          return { mode: 'ai', subtasks: parseBreakdownResponse(payload, total), fallbackMessage: '' };
+        })
+        .catch(function (code) {
+          var info = fallbackInfo(code);
+          return { mode: 'template', subtasks: templateBreakdown(total, kind), fallbackMessage: info[1] };
+        });
+    }
+    return Promise.resolve({
+      mode: 'template', subtasks: templateBreakdown(total, kind),
+      fallbackMessage: '未配置 DeepSeek Key，无法调用大模型。'
+    });
+  }
+
+  // ------------------------------------------------------------------ CSV 导出
+  function csvField(v) {
+    var s = v == null ? '' : String(v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function tasksToCsv(tasks) {
+    var cols = [
+      ['id', '编号'], ['title', '标题'], ['subject', '科目'], ['kind', '类型'], ['priority', '优先级'],
+      ['minutes', '预计分钟'], ['deadline', '截止时间'], ['status', '状态'], ['notes', '备注'],
+      ['createdAt', '创建时间'], ['completedAt', '完成时间']
+    ];
+    var lines = [cols.map(function (c) { return csvField(c[1]); }).join(',')];
+    (tasks || []).forEach(function (t) {
+      lines.push(cols.map(function (c) {
+        var v = t[c[0]];
+        if (c[0] === 'kind') v = KIND_LABELS[v] || v || '';
+        else if (c[0] === 'priority') v = PRIORITY_LABELS[v] || v || '';
+        else if (c[0] === 'status') v = STATUS_LABELS[v] || v || '';
+        return csvField(v == null ? '' : v);
+      }).join(','));
+    });
+    return '\ufeff' + lines.join('\r\n') + '\r\n';
+  }
+  function exportCsv() {
+    var tasks = loadTasks();
+    if (!tasks.length) { toast('还没有任务可以导出，先添加几条任务吧。', 'warning'); return; }
+    var csv = tasksToCsv(tasks);
+    var d = new Date();
+    var filename = 'tickplan-tasks-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '.csv';
+    if (window.AndroidBridge && window.AndroidBridge.shareText) {
+      try {
+        window.AndroidBridge.shareText(filename, csv);
+        toast('已生成 ' + filename + '（' + tasks.length + ' 条），请选择保存到文件或发送。', 'success');
+        return;
+      } catch (e) {}
+    }
+    try {
+      var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+      toast('已导出 ' + filename + '（' + tasks.length + ' 条）。', 'success');
+    } catch (e) {
+      if (window.AndroidBridge && window.AndroidBridge.copyText) {
+        window.AndroidBridge.copyText(csv);
+        toast('当前环境不支持直接下载，已把 CSV 内容复制到剪贴板。', 'success');
+      } else {
+        toast('当前环境不支持导出文件。', 'warning');
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ 测试 AI 连接
+  function testAiConnection() {
+    var saved = getSettings();
+    var elKey = document.getElementById('set-key'), elBase = document.getElementById('set-base');
+    var elModel = document.getElementById('set-model'), elTimeout = document.getElementById('set-timeout');
+    var key = String(elKey && elKey.value ? elKey.value : '').trim() || saved.deepseekKey;
+    var base = String(elBase && elBase.value ? elBase.value : '').trim().replace(/\/+$/, '') || saved.base;
+    var model = String(elModel && elModel.value ? elModel.value : '').trim() || saved.model;
+    var timeoutSec = Number(elTimeout && elTimeout.value) || (saved.timeoutMs / 1000);
+    var timeoutMs = Math.min(Math.max(8000, Math.min(60000, timeoutSec * 1000)), 20000);
+    if (!key) return Promise.resolve({ ok: false, message: '未配置 DeepSeek Key，当前为本地规则模式。' });
+    return postJson(base + '/chat/completions',
+      { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json; charset=utf-8' },
+      { model: model, messages: [{ role: 'user', content: '请只输出 JSON：{"ok":true}' }], max_tokens: 24, temperature: 0 },
+      timeoutMs
+    ).then(function (res) {
+      if (res && res.ok) return { ok: true, message: 'AI 连接成功：' + model + ' 可用。' };
+      var status = res ? res.status : 0;
+      if (status === 401 || status === 403) return { ok: false, message: 'AI 连接失败：Key 无效或没有权限（401/403），请检查 Key。' };
+      if (status === 404) return { ok: false, message: 'AI 连接失败：接口地址或模型名不可用（404），请检查 Base URL 与模型名。' };
+      if (status === 400 || status === 422) return { ok: false, message: 'AI 连接失败：接口拒绝了请求（400/422），请检查模型名与接口地址。' };
+      if (status === 429) return { ok: false, message: 'AI 连接失败：AI 接口限流或余额不足（429），请稍后再试。' };
+      return { ok: false, message: 'AI 连接失败：AI 服务暂时不可用（HTTP ' + status + '）。' };
+    }).catch(function (code) {
+      return { ok: false, message: 'AI 连接失败：' + (code === 'timeout' ? '请求超时，请检查网络或把超时调大。' : '网络不可达或接口异常。') };
+    });
+  }
+
+  function nextId(list) {
+    var max = 0;
+    (list || []).forEach(function (x) { var n = parseInt(x.id, 10) || 0; if (n > max) max = n; });
+    return max + 1;
+  }
+  function taskSpan(task) {
+    if (!task) return null;
+    var s = minuteOf(task.start), e = minuteOf(task.end);
+    var dl = parseDT(task.deadline);
+    if (s == null || e == null || e <= s || !dl) return null;
+    return { day: dateKey(dl), s: s, e: e };
+  }
+  function findSlotConflict(candidate, tasks, also) {
+    var span = taskSpan(candidate);
+    if (!span) return null;
+    var all = (tasks || []).concat(also || []);
+    for (var i = 0; i < all.length; i++) {
+      var other = all[i];
+      if (other === candidate) continue;
+      var od = taskSpan(other);
+      if (!od || od.day !== span.day) continue;
+      var overlapS = Math.max(span.s, od.s), overlapE = Math.min(span.e, od.e);
+      if (overlapS < overlapE) return { task: other, start: clockText(overlapS), end: clockText(overlapE) };
+    }
+    return null;
+  }
+  function slotConflictMessage(day, conflict) {
+    return '该时段已被占用：' + day + ' ' + conflict.start + '–' + conflict.end + ' 与「' + (conflict.task.title || '已有任务') +
+      '」的 ' + (conflict.task.start || '') + '–' + (conflict.task.end || '') + ' 冲突，请换一个时间段。';
+  }
+  function setTaskPriority(id, priority) {
+    var list = loadTasks(), found = null;
+    list.forEach(function (t) { if (String(t.id) === String(id)) { t.priority = priority; found = t; } });
+    saveTasks(list);
+    return found;
+  }
+  function addTask(cleaned) {
+    var list = loadTasks();
+    var task = {
+      id: nextId(list), title: cleaned.title, subject: cleaned.subject, kind: cleaned.kind, priority: cleaned.priority,
+      minutes: cleaned.minutes, deadline: cleaned.deadline, status: 'todo', notes: cleaned.notes || '',
+      start: cleaned.start || '', end: cleaned.end || '',
+      createdAt: fmtDT(new Date()), completedAt: ''
+    };
+    list.push(task);
+    saveTasks(list);
+    return task;
+  }
+  function setTaskStatus(id, status) {
+    var list = loadTasks(), found = null;
+    list.forEach(function (t) {
+      if (String(t.id) === String(id)) {
+        t.status = status;
+        t.completedAt = status === 'done' ? fmtDT(new Date()) : '';
+        found = t;
+      }
+    });
+    saveTasks(list);
+    return found;
+  }
+  function deleteTask(id) {
+    saveTasks(loadTasks().filter(function (t) { return String(t.id) !== String(id); }));
+  }
+  function computeStats(tasks) {
+    var now = new Date();
+    var todayKey = dateKey(now);
+    var s = { todo: 0, doing: 0, done: 0, dueToday: 0, overdue: 0, pendingMinutes: 0, doneMinutes: 0 };
+    (tasks || []).forEach(function (t) {
+      var st = t.status || 'todo';
+      var mins = parseInt(t.minutes, 10) || 0;
+      if (st === 'done') { s.done++; s.doneMinutes += mins; return; }
+      if (st === 'doing') s.doing++; else s.todo++;
+      s.pendingMinutes += mins;
+      var dl = String(t.deadline || '');
+      if (dl < fmtDT(now)) s.overdue++;
+      else if (dl.indexOf(todayKey) === 0) s.dueToday++;
+    });
+    return s;
+  }
+  function sortByDeadline(a, b) {
+    var ad = a.status === 'done' ? 1 : 0, bd = b.status === 'done' ? 1 : 0;
+    if (ad !== bd) return ad - bd;
+    if (String(a.deadline) < String(b.deadline)) return -1;
+    if (String(a.deadline) > String(b.deadline)) return 1;
+    return (a.id || 0) - (b.id || 0);
+  }
+  // ------------------------------------------------------------------ 提示与弹层
+  function clearToasts() { if (toastHost) toastHost.innerHTML = ''; }
+  function toast(message, kind) {
+    if (!toastHost) return;
+    var el = document.createElement('div');
+    el.className = 'toast' + (kind === 'warning' ? ' warning' : '');
+    el.textContent = message;
+    toastHost.appendChild(el);
+    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 3600);
+  }
+  function openModal(html) { modalHost.innerHTML = '<div class="modal-backdrop" data-action="close-modal"><div class="sheet" role="dialog" aria-modal="true">' + html + '</div></div>'; }
+  // 阻塞式提醒弹窗：必须点「知道了」才消失，期间其他位置一律不可点击
+
+
+  function closeModal() { modalHost.innerHTML = ''; }
+
+  // ------------------------------------------------------------------ 片段渲染
+  function optionList(options, selected, labels) {
+    return options.map(function (o) {
+      var text = labels && labels[o] ? labels[o] : o;
+      return '<option value="' + esc(o) + '"' + (String(o) === String(selected) ? ' selected' : '') + '>' + esc(text) + '</option>';
+    }).join('');
+  }
+  function defaultDeadline() {
+    var now = new Date();
+    var d = addDays(now, 1);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 22, 0, 0, 0);
+  }
+  function taskCardHtml(task) {
+    var st = task.status || 'todo';
+    var pr = task.priority || 'medium';
+    var dl = parseDT(task.deadline);
+    var overdue = st !== 'done' && dl && dl.getTime() < new Date().getTime();
+    var badges = '<span class="badge badge-' + esc(pr) + '">优先级 ' + esc(PRIORITY_LABELS[pr] || '中') + '</span>' +
+      '<span class="badge badge-' + esc(st) + '">' + esc(STATUS_LABELS[st] || st) + '</span>' +
+      '<span class="chip">' + esc(task.subject || '') + '</span>' +
+      '<span class="task-id">#' + padId(task.id) + '</span>';
+    var dlText = esc(fmtDeadline(dl)) + (overdue ? ' · <span class="overdue">已过期</span>' : '');
+    var note = task.notes ? '<p class="task-note">' + esc(truncate(task.notes, 120)) + '</p>' : '';
+    return '<article class="task-card' + (st === 'done' ? ' is-done' : '') + (overdue ? ' is-expired' : '') + '">' +
+      '<div class="task-head">' + badges + '</div>' +
+      '<div class="task-title">' + esc(task.title || '') + '</div>' +
+      '<div class="task-meta"><span>截止 · ' + dlText + '</span><span>预计 · ' + esc(fmtMin(task.minutes)) + '</span><span>' + esc(KIND_LABELS[task.kind] || '') + '</span></div>' + note +
+      '</article>';
+  }
+  function taskActionsHtml(task) {
+    var st = task.status || 'todo', out = '';
+    if (st === 'todo') out += '<button class="btn small" type="button" data-action="task-status" data-id="' + task.id + '" data-status="doing">开始</button>';
+    if (st !== 'done') out += '<button class="btn small primary" type="button" data-action="task-status" data-id="' + task.id + '" data-status="done">完成</button>';
+    if (st === 'done') out += '<button class="btn small" type="button" data-action="task-status" data-id="' + task.id + '" data-status="todo">恢复</button>';
+    out += '<button class="btn small danger" type="button" data-action="task-delete" data-id="' + task.id + '">删除</button>';
+    return '<div class="task-actions">' + out + '</div>';
+  }
+  function planBlocksHtml(blocks, courseOcc) {
+    courseOcc = courseOcc || {};
+    var groups = {}, keyMap = {};
+    (blocks || []).forEach(function (b) {
+      if (!groups[b.date]) { groups[b.date] = []; keyMap[b.date] = 1; }
+      groups[b.date].push(b);
+    });
+    // 课程按课程表的日期同步：没有学习块但当天有课也要显示
+    Object.keys(courseOcc).forEach(function (k) { if (courseOcc[k] && courseOcc[k].length) keyMap[k] = 1; });
+    var keys = Object.keys(keyMap).sort();
+    if (!keys.length) return '<p class="hint">计划里还没有时间块。</p>';
+    return keys.map(function (day) {
+      var merged = (groups[day] || []).concat(courseOcc[day] || []);
+      return '<div class="plan-day"><div class="plan-day-head">' + esc(dayLabel(day)) + '</div>' +
+        dayTimelineHtml(day, merged) + '</div>';
+    }).join('');
+  }
+  // 排程页课程时间：按排程 createdAt + horizonDays（并覆盖学习块日期）展开课程表
+  function planCourseMap(plan) {
+    var blocks = (plan && plan.blocks) || [];
+    var keys = blocks.map(function (b) { return b.date; }).filter(Boolean).sort();
+    var pd0 = null, pd1 = null;
+    var created = plan && parseDT(plan.createdAt || '');
+    if (created) {
+      pd0 = new Date(created.getFullYear(), created.getMonth(), created.getDate());
+      pd1 = addDays(pd0, Math.max(1, parseInt(plan.horizonDays, 10) || HORIZON_DAYS) - 1);
+    }
+    if (keys.length) {
+      var k0 = parseDateOnly(keys[0]), k1 = parseDateOnly(keys[keys.length - 1]);
+      if (k0 && (!pd0 || k0.getTime() < pd0.getTime())) pd0 = k0;
+      if (k1 && (!pd1 || k1.getTime() > pd1.getTime())) pd1 = k1;
+    }
+    if (!pd0 || !pd1) return {};
+    var sem = currentSemester();
+    return courseOccurrencesByDate(semesterCourses(sem.id), sem.startDate, pd0, pd1);
+  }
+  function planBannerHtml(plan) {
+    var blocks = plan.blocks || [];
+    var total = blocks.reduce(function (n, b) { return n + (parseInt(b.minutes, 10) || 0); }, 0);
+    var created = String(plan.createdAt || '').slice(5, 16);
+    var prefs = loadPrefs();
+    var rhythm = '学习 ' + (plan.studyMinutes != null ? plan.studyMinutes : prefs.study) + ' 分钟 / 休息 ' + (plan.restMinutes != null ? plan.restMinutes : prefs.rest) + ' 分钟';
+    if (plan.mode === 'ai') {
+      return '<div class="mode-banner ai"><span class="mode-mark">AI</span><div><strong>AI 排程 · ' + blocks.length + ' 块 · 共 ' + esc(fmtMin(total)) + '</strong>' +
+        '<span class="body">生成于 ' + esc(created) + ' · ' + esc(rhythm) + '</span></div></div>';
+    }
+    var note = String(plan.summary || '').trim();
+    return '<div class="mode-banner rule"><span class="mode-mark">规</span><div><strong>规则排程 · ' + blocks.length + ' 块 · 共 ' + esc(fmtMin(total)) + '</strong>' +
+      '<span class="body">生成于 ' + esc(created) + ' · ' + esc(rhythm) + (note ? ' · ' + esc(note) : '') + '</span></div></div>';
+  }
+  function taskFormHtml(drafts) {
+    var list = drafts && drafts.length ? drafts : [null];
+    var multiple = list.length > 1;
+    var saved = state.taskForm || {};
+    var html = '<form id="task-form" class="form-stack" novalidate>';
+    list.forEach(function (draft, idx) {
+      var sfx = multiple ? '-' + idx : '';
+      var dl = (draft && parseDT(draft.deadline)) || defaultDeadline();
+      var title = saved['title' + sfx] != null ? saved['title' + sfx] : (draft ? draft.title : '');
+      var dateVal = saved['date' + sfx] || dateKey(dl);
+      var startVal = saved['start' + sfx] != null ? saved['start' + sfx] : '00:00';
+      var endVal = saved['end' + sfx] != null ? saved['end' + sfx] : '00:00';
+      if (multiple) html += '<div class="draft-sep">任务 ' + (idx + 1) + '</div>';
+      html += '<div class="field"><label for="tf-title' + sfx + '">任务内容 *</label>' +
+        '<input id="tf-title' + sfx + '" data-draft="title' + sfx + '" type="text" maxlength="40" placeholder="例如：高数第三章习题（3.1–3.4）" value="' + esc(title) + '"></div>' +
+        '<div class="field"><label for="tf-date' + sfx + '">日期 *</label>' +
+        '<input id="tf-date' + sfx + '" data-draft="date' + sfx + '" type="date" value="' + esc(dateVal) + '"></div>' +
+        '<div class="field-row">' +
+        '<div class="field"><label for="tf-start' + sfx + '">时间段（开始）</label>' +
+        '<input id="tf-start' + sfx + '" data-draft="start' + sfx + '" type="time" value="' + esc(startVal) + '"></div>' +
+        '<div class="field"><label for="tf-end' + sfx + '">时间段（结束）</label>' +
+        '<input id="tf-end' + sfx + '" data-draft="end' + sfx + '" type="time" value="' + esc(endVal) + '"></div>' +
+        '</div>';
+    });
+      '<div id="task-form-error"></div>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">' + (multiple ? '保存全部（' + list.length + ' 条）' : '保存任务') + '</button>' +
+      '<button class="btn" type="button" data-action="task-form-clear">收起并清空</button></div></form>';
+    return html;
+  }
+
+  function breakdownHtml() {
+    var bd = state.breakdown;
+    var f = state.bdForm || {};
+    var now = new Date();
+    var defDl = addDays(now, 1);
+    var busy = state.busy === 'breakdown';
+    var html = '<details class="more-opts bd-wrap"' + (bd || busy ? ' open' : '') + '><summary>更多：AI 拆解大任务</summary>' +
+      '<form id="bd-form" class="form-stack" novalidate>' +
+      '<div class="field"><label for="bd-goal">大任务</label><input id="bd-goal" type="text" maxlength="60" placeholder="例如：复习高数第三章" value="' + esc(f.goal || '') + '"></div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label for="bd-subject">科目</label><select id="bd-subject">' + optionList(SUBJECTS, f.subject || SUBJECTS[0]) + '</select></div>' +
+      '<div class="field"><label for="bd-kind">类型</label><select id="bd-kind">' + optionList(KINDS, f.kind || 'homework', KIND_LABELS) + '</select></div></div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label for="bd-minutes">总时长（分钟）</label><input id="bd-minutes" type="number" min="30" max="480" step="10" value="' + esc(f.minutes || 90) + '"></div>' +
+      '<div class="field"><label for="bd-date">截止日期</label><input id="bd-date" type="date" value="' + esc(f.date || dateKey(defDl)) + '"></div></div>' +
+      '<div class="field"><label for="bd-time">截止时间</label><input id="bd-time" type="time" value="' + esc(f.time || '22:00') + '"></div>' +
+      '<div id="bd-form-error"></div>' +
+      '<button class="btn block" type="submit"' + (busy ? ' disabled' : '') + '>' + (busy ? '正在拆解…' : 'AI 拆解') + '</button></form>';
+    if (bd) {
+      var msg = bd.mode === 'ai'
+        ? 'AI 已拆解完成，请勾选要加入的子任务。'
+        : (bd.fallbackMessage || '未配置 Key') + '已用模板拆解，请勾选要加入的子任务。';
+      html += '<div class="bd-result"><div class="note' + (bd.mode === 'ai' ? '' : ' warning') + '"><div class="note-body"><b>' + esc(bd.goal) + '</b><br>' + esc(msg) +
+        '<br>截止 ' + esc(fmtDeadline(parseDT(bd.deadline))) + ' · 共 ' + esc(fmtMin(bd.totalMinutes)) + '</div></div>';
+      html += '<div class="bd-list">' + bd.subtasks.map(function (s, i) {
+        return '<label class="bd-pick"><input type="checkbox" data-bd-index="' + i + '" checked><span class="bd-pick-title">' + esc(s.title) + '</span><span class="bd-pick-min">' + esc(fmtMin(s.minutes)) + '</span></label>';
+      }).join('') + '</div>';
+      html += '<div class="btn-row grow"><button class="btn primary" type="button" data-action="bd-add">加入任务清单</button><button class="btn" type="button" data-action="bd-cancel">取消拆解</button></div></div>';
+    }
+    html += '</details>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ 页面
+  function todayTaskBlocks(tasks, plan, now) {
+    // 首页只显示当日所有任务及它们的时间段：不用生成的学习计划块，也不显示休息块
+    var todayKey = dateKey(now);
+    var out = [];
+    (tasks || []).forEach(function (t) {
+      var dl = parseDT(t.deadline);
+      if (!dl || dateKey(dl) !== todayKey) return;
+      var s = minuteOf(t.start), e = minuteOf(t.end);
+      if (s == null || e == null || e <= s) {
+        var endM = dl.getHours() * 60 + dl.getMinutes();
+        var dur = Math.max(10, parseInt(t.minutes, 10) || 0);
+        s = Math.max(0, endM - dur);
+        e = endM > s ? endM : Math.min(1440, s + 10);
+      }
+      out.push({
+        id: t.id, start: clockText(s), end: clockText(e), s: s, e: e,
+        title: t.title || '', subject: t.subject || '', status: t.status || 'todo', priority: t.priority || 'medium',
+        deadline: t.deadline || ''
+      });
+    });
+    out.sort(function (a, b) { return a.s !== b.s ? a.s - b.s : ((a.id || 0) - (b.id || 0)); });
+    return out;
+  }
+
+  function dayTimelineHtml(day, blocks, emptyHtml, showState) {
+    var list = (blocks || []).filter(function (b) { return b.date === day || !b.date; }).slice().sort(function (a, b) {
+      var sa = minuteOf(a.start), sb = minuteOf(b.start);
+      if (sa !== sb) return (sa || 0) - (sb || 0);
+      return (a.id || 0) - (b.id || 0);
+    });
+    var placements = [];
+    list.forEach(function (b) {
+      var s = minuteOf(b.start), e = minuteOf(b.end);
+      var geo = axisGeometry(s, e);
+      if (geo) placements.push({ b: b, s: s, geo: geo });
+    });
+    var hourPx = axisHourPx(placements.map(function (p) { return p.geo; }));
+    var hours = '';
+    for (var h = AXIS_START / 60; h < AXIS_END / 60; h++) hours += '<div class="dt-hour"><span>' + pad(h) + ':00</span></div>';
+    hours += '<div class="dt-hour dt-hour-end"><span>' + pad(AXIS_END / 60) + ':00</span></div>';
+    var items = placements.map(function (p) {
+      var b = p.b, s = p.s, geo = p.geo;
+      var top = Math.min(geo.top, 99).toFixed(3), height = geo.height.toFixed(3);
+      // 完全在 23:00 之后的块：贴住时间轴底端（bottom:0），避免固定 min-height 把块顶出轨道
+      var style = (s >= AXIS_END) ? 'bottom:0' : ('top:' + top + '%;height:' + height + '%');
+      var isCourse = !!(b.isCourse || b.is_course);
+      var isRest = !!b.is_rest;
+      var expired = false;
+      if (!isCourse && !isRest && b.status !== 'done' && b.deadline) {
+        var bdl = parseDT(b.deadline);
+        expired = !!(bdl && bdl.getTime() < new Date().getTime());
+      }
+      var subject = b.subject || (isCourse ? courseSubject(b.title || '') : '');
+      var tip = b.start + '–' + b.end + ' ' + (b.title || '') + (isCourse && b.room ? ' · ' + b.room : '');
+      var done = showState && b.status === 'done';
+      var markers = '';
+      if (showState && !isRest && !isCourse) {
+        // 课程不提供「点击完成」；只有任务可以标记完成 / 选择重要程度
+        var nextStatus = done ? 'todo' : 'done';
+        var aria = done ? '标记为未完成' : '标记为已完成';
+        var pid = esc(b.id == null ? '' : b.id);
+        var plabel = PRIORITY_LABELS[b.priority] || '中';
+        markers += '<button class="dt-status p-' + esc(b.priority || 'medium') + '" type="button" data-action="task-status" data-id="' + pid +
+          '" data-status="' + nextStatus + '" data-priority="' + esc(b.priority || 'medium') + '"' +
+          (isCourse ? ' data-course="1" data-title="' + esc(b.title || '') + '"' : '') +
+          ' aria-label="' + aria + '（当前重要程度' + plabel + '，长按切换）" title="' + aria + '（长按切换重要程度）">' + (done ? '✓' : '') + '</button>';
+      }
+      var toneCls = subject ? ' subj-' + subjectTone(subject) : '';
+      var hint = isCourse ? '<span class="dt-course-mark" aria-hidden="true">课</span>' : '';
+      return '<div class="dt-block' + (isRest ? ' is-rest' : '') + (isCourse ? ' is-course' : '') + toneCls + (done ? ' is-done' : '') + (expired ? ' is-expired' : '') + '" data-id="' + esc(b.id == null ? '' : b.id) + '" data-course="' + (isCourse ? '1' : '0') + '" data-title="' + esc(b.title || '') + '" style="' + style + '" title="' + esc(tip) + '">' +
+        '<span class="dt-block-time">' + esc(b.start) + '–' + esc(b.end) + '</span>' + markers + hint +
+        '<span class="dt-block-title">' + esc(b.title || '') + '</span></div>';
+    }).join('');
+    var empty = placements.length ? '' : '<div class="dt-empty">' + (emptyHtml || '这一天还没有安排') + '</div>';
+    return '<div class="dt" style="--dt-hour:' + hourPx + 'px" data-hour-px="' + hourPx + '"><div class="dt-hours" aria-hidden="true">' + hours + '</div>' +
+      '<div class="dt-track">' + items + empty + '</div></div>';
+  }
+
+  function renderHome() {
+    var tasks = loadTasks(), plan = loadPlan();
+    var now = new Date();
+    var today = dateKey(now);
+    var sem = currentSemester();
+    var todayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var courseMap = courseOccurrencesByDate(semesterCourses(sem.id), sem.startDate, todayDate, todayDate);
+    var blocks = todayTaskBlocks(tasks, plan, now).concat(courseMap[today] || []);
+    var html = '<div class="home-top"><h1>' +
+      (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + WEEKDAYS[(now.getDay() + 6) % 7] + '</h1></div>';
+    html += dayTimelineHtml(today, blocks,
+      '今天没有到期任务 · <button class="link" type="button" data-action="goto-add">添加任务</button>', true);
+    return html;
+  }
+
+  // ------------------------------------------------------------------ 任务月历
+  function buildCalendar(year, month, tasks, today, courseMinutes) {
+    today = today || new Date();
+    courseMinutes = courseMinutes || {};
+    var todayKey = dateKey(today);
+    var first = new Date(year, month - 1, 1);
+    var last = new Date(year, month, 0);
+    var gridStart = new Date(year, month - 1, 1 - ((first.getDay() + 6) % 7));
+    var gridEnd = new Date(year, month - 1, last.getDate() + (6 - ((last.getDay() + 6) % 7)));
+    var byDay = {};
+    (tasks || []).forEach(function (t) {
+      var dl = parseDT(t.deadline);
+      if (!dl) return;
+      var k = dateKey(dl);
+      (byDay[k] = byDay[k] || []).push(t);
+    });
+    var rank = { high: 0, medium: 1, low: 2 };
+    Object.keys(byDay).forEach(function (k) {
+      byDay[k].sort(function (a, b) {
+        var da = String(a.deadline), db = String(b.deadline);
+        if (da !== db) return da < db ? -1 : 1;
+        var ra = rank[a.priority] == null ? 1 : rank[a.priority];
+        var rb = rank[b.priority] == null ? 1 : rank[b.priority];
+        if (ra !== rb) return ra - rb;
+        return (a.id || 0) - (b.id || 0);
+      });
+    });
+    var weeks = [], totalTasks = 0, totalMinutes = 0, done = 0, pending = 0;
+    var d = new Date(gridStart.getTime());
+    while (d.getTime() <= gridEnd.getTime()) {
+      var week = [];
+      for (var i = 0; i < 7; i++) {
+        var k = dateKey(d);
+        var items = byDay[k] || [];
+        var inMonth = d.getMonth() === month - 1 && d.getFullYear() === year;
+        var pendingItems = items.filter(function (x) { return x.status !== 'done'; });
+        var pendingMinutes = pendingItems.reduce(function (n, t) { return n + (parseInt(t.minutes, 10) || 0); }, 0);
+        var load = dayLoad(pendingMinutes);
+        var cell = {
+          date: k, day: d.getDate(), inMonth: inMonth, isToday: k === todayKey,
+          pending: pendingItems.length, pendingMinutes: pendingMinutes,
+          loadLevel: load.level, loadPct: load.pct, tasks: items, count: items.length,
+          courseMinutes: parseInt(courseMinutes[dateKey(d)], 10) || 0,
+          done: items.filter(function (t) { return t.status === 'done'; }).length,
+          minutes: items.reduce(function (n, t) { return n + (parseInt(t.minutes, 10) || 0); }, 0)
+        };
+        if (inMonth) {
+          totalTasks += items.length;
+          totalMinutes += cell.minutes;
+          done += items.filter(function (t) { return t.status === 'done'; }).length;
+          pending += items.filter(function (t) { return t.status !== 'done'; }).length;
+        }
+        week.push(cell);
+        d = addDays(d, 1);
+      }
+      weeks.push(week);
+    }
+    return {
+      year: year, month: month, label: year + '年' + month + '月', weeks: weeks,
+      totalTasks: totalTasks, totalMinutes: totalMinutes, done: done, pending: pending
+    };
+  }
+
+  function monthTaskListHtml(tasks, year, month, now) {
+    var groups = {};
+    (tasks || []).forEach(function (t) {
+      var dl = parseDT(t.deadline);
+      if (!dl || dl.getFullYear() !== year || dl.getMonth() + 1 !== month) return;
+      var k = dateKey(dl);
+      (groups[k] = groups[k] || []).push(t);
+    });
+    // 日期分组顺序：先显示今天～当月最后一天，再显示当月第一天～昨天（过期日期移到后面）；
+    // 查看整月都在今天之前 / 之后的月份时，该月内仍按日期升序
+    var todayKey = dateKey(now || new Date());
+    var keys = Object.keys(groups).sort(function (a, b) {
+      var fa = a >= todayKey ? 0 : 1, fb = b >= todayKey ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
+    if (!keys.length) return '<p class="task-empty month-empty">本月还没有任务或课程记录。</p>';
+    return '<div class="month-list">' + keys.map(function (k) {
+      var items = groups[k].slice().sort(function (a, b) {
+        var da = (a.status === 'done' || taskItemExpired(a, now)) ? 1 : 0;
+        var db = (b.status === 'done' || taskItemExpired(b, now)) ? 1 : 0;
+        if (da !== db) return da - db;
+        var ta = String(a.deadline || ''), tb = String(b.deadline || '');
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        return (a.id || 0) - (b.id || 0);
+      });
+      var rows = items.map(function (t) {
+        var dl = parseDT(t.deadline) || now;
+        var isCourse = !!(t.isCourse || t.is_course);
+        // 课程：过了下课时间自动视为已完成（灰色），不需要手动点击完成
+        var done = t.status === 'done' || (isCourse && dl.getTime() < now.getTime());
+        // 红色警告只给「到期未完成」的任务
+        var expired = taskItemExpired(t, now);
+        var titleHtml;
+        if (isCourse) {
+          titleHtml = '<span class="task-row-course" aria-hidden="true">课</span>' + esc(t.title || '') + (t.room ? ' · ' + esc(t.room) : '');
+        } else {
+          titleHtml = esc(t.title || '');
+        }
+        return '<div class="task-row' + (done ? ' is-done' : '') + (expired ? ' is-expired' : '') + (isCourse ? ' is-course' : '') + '">' +
+          '<span class="task-row-time">' + esc(taskTimeLabel(t, dl)) + '</span>' +
+          '<span class="task-row-title">' + titleHtml + '</span>' +
+          '<span class="task-row-state" aria-label="' + (done ? '已完成' : (expired ? '已过期' : '未完成')) + '">' + (done ? '✓' : '') + '</span></div>';
+      }).join('');
+      var mins = items.reduce(function (n, t) { return n + (parseInt(t.minutes, 10) || 0); }, 0);
+      return '<div class="month-day" id="day-' + k + '"><div class="month-day-head"><h3>' + esc(dayLabel(k)) + '</h3>' +
+        '<span class="month-day-meta">' + items.length + ' 项 · ' + esc(fmtMin(mins)) + '</span></div>' + rows + '</div>';
+    }).join('') + '</div>';
+  }
+
+  // 日历月列表：未完成且已过截止时刻（课程的截止时刻即下课时间）的条目视为「已过期」
+  function taskItemExpired(t, now) {
+    if (String(t.status || '') === 'done') return false;
+    if (t.isCourse || t.is_course) return false;   // 课程过期后自动已完成，只有任务会红色警告
+    var dl = parseDT(t.deadline);
+    return !!(dl && dl.getTime() < (now || new Date()).getTime());
+  }
+
+  function calendarViewHtml() {
+    var tasks = loadTasks();
+    var now = new Date();
+    var y = state.calYear, m = state.calMonth;
+    var semCal = currentSemester();
+    var calFirst = new Date(y, m - 1, 1), calLast = new Date(y, m, 0);
+    var courseOcc = courseOccurrencesByDate(semesterCourses(semCal.id), semCal.startDate, calFirst, calLast);
+    var courseItems = [];
+    Object.keys(courseOcc).forEach(function (k) {
+      (courseOcc[k] || []).forEach(function (c) {
+        var item = {};
+        for (var p in c) if (Object.prototype.hasOwnProperty.call(c, p)) item[p] = c[p];
+        item.deadline = k + ' ' + (c.end || '23:59');
+        item.minutes = Math.max(1, (minuteOf(c.end) || 0) - (minuteOf(c.start) || 0));
+        item.isCourse = true;
+        item.is_course = true;
+        courseItems.push(item);
+      });
+    });
+    var allTasks = tasks.concat(courseItems);
+    var courseMinutes = {};
+    Object.keys(courseOcc).forEach(function (k) {
+      var mins = 0;
+      (courseOcc[k] || []).forEach(function (c) {
+        var cs = minuteOf(c.start), ce = minuteOf(c.end);
+        if (cs !== null && ce !== null && ce > cs) mins += ce - cs;
+      });
+      courseMinutes[k] = mins;
+    });
+    var grid = buildCalendar(y, m, allTasks, now, courseMinutes);
+    var html = '<div class="cal"><div class="cal-bar">' +
+      '<button class="cal-nav" type="button" data-action="cal-prev">‹ 上月</button>' +
+      '<div class="cal-title">' + esc(grid.label) + '</div>' +
+      '<button class="cal-nav" type="button" data-action="cal-next">下月 ›</button>' +
+      '<button class="cal-today" type="button" data-action="cal-today">今天</button></div>';
+    html += '<div class="cal-grid cal-head">' + ['一', '二', '三', '四', '五', '六', '日'].map(function (c) { return '<span>' + c + '</span>'; }).join('') + '</div>';
+    html += '<div class="cal-grid cal-body">';
+    grid.weeks.forEach(function (week) {
+      week.forEach(function (cell) {
+        var cls = 'cal-cell' + (cell.inMonth ? '' : ' is-out') + (cell.isToday ? ' is-today' : '');
+        html += '<div class="' + cls + '" data-date="' + cell.date + '"><span class="cal-day">' + cell.day + '</span>';
+        if (cell.inMonth) {
+          var cMin = cell.courseMinutes || 0;
+          if (cell.count || cMin) {
+            var occ = dayOccupancy(cell.minutes, cMin);
+            var pct = occ.totalPct;
+            var cPct = occ.coursePct;
+            var level = occ.busy ? 'busy' : 'free';
+            var tip = '任务 ' + fmtMin(cell.minutes) + (cMin ? ' · 课程 ' + fmtMin(cMin) : '');
+            // 底色：灰色整环；有任务才画红/绿总占比段
+            // 课程段（蓝）从同一起点起画且最后绘制：始终是圆环的头一段，不会跑到中间或末尾
+            var fillArc = cell.minutes
+              ? '<circle class="cal-ring-fill" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="' + pct + ' 100" transform="rotate(-90 10 10)"></circle>'
+              : '';
+            var courseArc = cPct
+              ? '<circle class="cal-ring-course" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="' + cPct + ' 100" transform="rotate(-90 10 10)"></circle>'
+              : '';
+            html += '<span class="cal-ring is-' + level + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '" role="img">' +
+              '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">' +
+              '<circle class="cal-ring-track" cx="10" cy="10" r="7.5"></circle>' +
+              fillArc + courseArc +
+              '</svg></span>';
+          }
+        }
+        html += '</div>';
+      });
+    });
+    html += '</div>';
+    html += '<div class="cal-foot"><span>本月共 ' + grid.totalTasks + ' 项 · 待完成 ' + grid.pending + ' · 已完成 ' + grid.done + ' · 预计 ' + esc(fmtMin(grid.totalMinutes)) + '</span>' +
+      '<span class="cal-legend"><i class="cal-ring-dot is-free"></i>适中<i class="cal-ring-dot is-busy"></i>忙<i class="cal-ring-dot is-course"></i>课</span></div></div>';
+    html += monthTaskListHtml(allTasks, y, m, now);
+    return html;
+  }
+
+  function refreshTaskView() {
+    var wrap = document.getElementById('task-view');
+    if (wrap) wrap.innerHTML = calendarViewHtml();
+  }
+
+  function renderTasks() {
+    var drafts = state.drafts || [];
+    var html = '<div class="sec-head"><h2>日历</h2><button class="btn small" type="button" data-action="toggle-add">' +
+      (state.showAddForm ? '收起' : '＋ 新建任务') + '</button></div>';
+    if (state.showAddForm) {
+      html += '<details class="task-form-wrap" open><summary>' + (drafts.length ? '已解析 ' + drafts.length + ' 条任务' : '新建任务') + '</summary><div class="card">';
+      html += '<div class="home-add"><input type="text" id="cal-nl" aria-label="一句话添加" placeholder="一句话添加：明天下午三点前交英语作文 40 分钟">' +
+        '<button class="btn primary" type="button" data-action="nl-parse" data-target="cal-nl">添加</button></div>';
+      if (drafts.length) {
+        html += '<div class="note"><div class="note-body"><b>已解析出 ' + drafts.length + ' 条任务</b><br>' +
+          drafts.map(function (d, i) {
+            return (i + 1) + '. ' + esc(d.title) + ' · ' + esc(fmtMin(d.minutes)) + (d.start && d.end ? ' · 计划 ' + esc(d.start) + '–' + esc(d.end) : '') + ' · 截止 ' + esc(fmtDeadline(parseDT(d.deadline)));
+          }).join('<br>') + '<br>逐条核对（可修改），确认后点下方一起保存。</div></div>';
+      }
+      html += taskFormHtml(drafts);
+      html += breakdownHtml();
+      html += '</div></details>';
+    }
+    html += planSectionHtml();
+    html += slotsSectionHtml();
+    html += '<div id="task-view">' + calendarViewHtml() + '</div>';
+    return html;
+  }
+
+  function planSectionHtml() {
+    var prefs = loadPrefs(), plan = loadPlan();
+    var html = '<details class="plan-fold"' + (state.planOpen ? ' open' : '') + '><summary>生成计划（学习 / 休息节奏）</summary><div class="card">';
+    html += '<div class="field-row"><div class="field"><label for="plan-study">学习时长（分钟）</label>' +
+      '<input id="plan-study" type="number" min="10" max="120" step="5" value="' + prefs.study + '"></div>' +
+      '<div class="field"><label for="plan-rest">休息时长（分钟）</label>' +
+      '<input id="plan-rest" type="number" min="0" max="60" step="5" value="' + prefs.rest + '"></div></div>' +
+      '<div class="btn-row"><button class="btn primary block" type="button" data-action="plan-generate">保存时长并生成计划</button></div>';
+    if (plan && plan.blocks && plan.blocks.length) {
+      html += planBannerHtml(plan) + planBlocksHtml(plan.blocks.concat(restBlocksFor(plan.blocks, prefs.rest)), planCourseMap(plan));
+    }
+    html += '</div></details>';
+    return html;
+  }
+
+  function slotsSectionHtml() {
+    var slots = loadSlots();
+    var html = '<details class="plan-fold"' + (state.slotsOpen ? ' open' : '') + '><summary>学习时间轴（每周可学习的时段）</summary><div class="card">';
+    html += '<form id="slot-form" class="form-stack" novalidate>' +
+      '<div class="field"><label for="sl-day">星期</label><select id="sl-day">' +
+      WEEKDAYS.map(function (w, i) { return '<option value="' + i + '">' + esc(w) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field-row"><div class="field"><label for="sl-start">开始</label><input id="sl-start" type="time" value="19:00"></div>' +
+      '<div class="field"><label for="sl-end">结束</label><input id="sl-end" type="time" value="21:00"></div></div>' +
+      '<div id="slot-form-error"></div><div class="btn-row"><button class="btn primary block" type="submit">添加时段</button></div></form>';
+    if (!slots.length) {
+      html += '<p class="hint">还没有学习时间轴。</p>';
+    } else {
+      html += slots.map(function (s) {
+        var s1 = minuteOf(s.start), e1 = minuteOf(s.end);
+        var len = (s1 !== null && e1 !== null) ? (e1 - s1) : 0;
+        return '<div class="slot-row"><span class="slot-day">' + esc(WEEKDAYS[parseInt(s.weekday, 10)] || '') + '</span>' +
+          '<span class="slot-time">' + esc(s.start) + ' – ' + esc(s.end) + '</span>' +
+          '<span class="slot-len">' + esc(fmtMin(len)) + '</span>' +
+          '<button class="btn small danger" type="button" data-action="slot-delete" data-id="' + esc(s.id) + '">删除</button></div>';
+      }).join('');
+    }
+    html += '</div></details>';
+    return html;
+  }
+
+
+  function renderSettings() {
+    var s = getSettings(), tasks = loadTasks(), slots = loadSlots();
+    var configured = deepseekEnabled();
+    var html = '<div class="sec-head"><h2>AI 配置</h2></div>';
+    html += '<form id="settings-form" class="form-stack">' +
+      '<div class="field"><label for="set-key">DEEPSEEK_API_KEY</label><input id="set-key" type="password" autocomplete="off" placeholder="' + (configured ? '留空保持当前' : '留空保持本地规则模式') + '" value="' + esc(s.deepseekKey) + '"></div>' +
+      '<div class="field"><label for="set-base">接口地址</label><input id="set-base" type="text" value="' + esc(s.base) + '"></div>' +
+      '<div class="field-row"><div class="field"><label for="set-model">模型</label><input id="set-model" type="text" value="' + esc(s.model) + '"></div>' +
+      '<div class="field"><label for="set-timeout">超时（秒）</label><input id="set-timeout" type="number" min="8" max="60" step="1" value="' + Math.round(s.timeoutMs / 1000) + '"></div></div>' +
+      '<button class="btn primary block" type="submit">保存 AI 设置</button>' +
+      '<div class="btn-row grow"><button class="btn" type="button" data-action="ai-test">测试 AI 连接</button>' +
+      '<button class="btn" type="button" data-action="clear-key"' + (configured ? '' : ' disabled') + '>清除 Key</button></div>' +
+      '<div id="ai-test-result"></div></form>';
+    var prefs = loadPrefs();
+
+    html += courseFetchHtml();
+    html += '<div class="sec-head"><h2>本机数据</h2></div>';
+    html += '<div class="form-stack">' +
+      '<button class="btn small block" type="button" data-action="export-csv">导出任务 CSV</button>' +
+      '<button class="btn small danger block" type="button" data-action="clear-data">清空本机数据</button></div>';
+    html += '<p class="hint" style="text-align:center">v' + VERSION + '</p>';
+    return html;
+  }
+
+  function updateAiPill() {
+    var pill = document.getElementById('aiPill');
+    var dot = document.getElementById('headerAiDot');
+    var label = document.getElementById('aiPillText');
+    if (!pill) return;
+    var on = deepseekEnabled();
+    pill.className = 'ai-pill ' + (on ? 'on' : 'off');
+    pill.title = on ? 'AI 主路径：DeepSeek 已配置' : '本地规则模式：未配置 DeepSeek Key';
+    if (label) label.textContent = on ? 'AI' : '本地';
+    if (dot) dot.className = 'status-dot ' + (on ? 'on' : 'off');
+  }
+
+  // 时间表设置里改节数 / 重排时保持当前滚动位置，不跳回页面顶部
+  function showAiMask(text) {
+    hideAiMask();
+    var el = document.createElement('div');
+    el.className = 'ai-mask';
+    el.id = 'aiMask';
+    el.innerHTML = '<div class="ai-mask-card"><span class="ai-spinner"></span><p>' + esc(text || 'AI 正在计算…') + '</p></div>';
+    document.body.appendChild(el);
+  }
+  function hideAiMask() {
+    var el = document.getElementById('aiMask');
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+  function copyToClipboard(text) {
+    var t = String(text || '');
+    try {
+      if (window.AndroidBridge && window.AndroidBridge.copyText) { window.AndroidBridge.copyText(t); return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t); return; }
+    } catch (e) {}
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+    } catch (e) {}
+  }
+  function restBlocksFor(blocks, restMin) {
+    var rest = Math.max(0, parseInt(restMin, 10) || 0);
+    if (!rest) return [];
+    var groups = {};
+    (blocks || []).forEach(function (b) { var k = b.date; (groups[k] = groups[k] || []).push(b); });
+    var out = [];
+    Object.keys(groups).forEach(function (day) {
+      var items = groups[day].slice().sort(function (a, b) { return (minuteOf(a.start) || 0) - (minuteOf(b.start) || 0); });
+      for (var i = 0; i < items.length - 1; i++) {
+        var pe = minuteOf(items[i].end), ns = minuteOf(items[i + 1].start);
+        if (pe === null || ns === null || ns - pe < Math.max(5, rest)) continue;
+        out.push({ date: day, start: clockText(pe), end: clockText(ns), title: '休息', minutes: ns - pe, is_rest: true, task_id: 0 });
+      }
+    });
+    return out;
+  }
+  function courseTaskConflicts(courses, tasks, semesterStart) {
+    var occ = courseOccurrencesByDate(courses, semesterStart, new Date(), addDays(new Date(), 60));
+    var busy = {};
+    Object.keys(occ).forEach(function (k) {
+      var ranges = [];
+      (occ[k] || []).forEach(function (c) {
+        var s = minuteOf(c.start), e = minuteOf(c.end);
+        if (s !== null && e !== null && e > s) ranges.push({ s: s, e: e, name: c.name || '' });
+      });
+      if (ranges.length) busy[k] = ranges;
+    });
+    var out = [];
+    (tasks || []).forEach(function (t) {
+      var ts = minuteOf(t.start), te = minuteOf(t.end);
+      if (ts === null || te === null || te <= ts) return;
+      var dl = parseDT(t.deadline); if (!dl) return;
+      var key = dateKey(dl);
+      (busy[key] || []).forEach(function (r) {
+        if (ts < r.e && te > r.s) {
+          out.push({ id: t.id, date: key, start: t.start || '', end: t.end || '', title: t.title || '', course: r.name });
+        }
+      });
+    });
+    return out;
+  }
+  function conflictReportText(list) {
+    return (list || []).map(function (c) { return c.date + ' ' + c.start + '–' + c.end + ' ' + c.title; }).join('\n');
+  }
+  function showConflictModal(list) {
+    var text = conflictReportText(list);
+    state.conflictText = text;
+    var items = (list || []).map(function (c) {
+      return '<li>' + esc(c.date + ' ' + c.start + '–' + c.end + ' ' + c.title) + '</li>';
+    }).join('');
+    openModal('<h3>课程优先，这 ' + list.length + ' 个任务被上课时间占用</h3>' +
+      '<div class="sheet-sub">已自动移出日程。</div>' +
+      '<ul class="conflict-list">' + items + '</ul>' +
+      '<textarea class="conflict-text" rows="' + Math.min(8, list.length + 1) + '" readonly>' + esc(text) + '</textarea>' +
+      '<div class="btn-row"><button class="btn primary" type="button" data-action="copy-conflict-text">一键复制</button>' +
+      '<button class="btn" type="button" data-action="close-modal">知道了</button></div>');
+  }
+  function taskCourseConflict(courses, semesterStart, dateStr, startMin, endMin) {
+    if (!courses || !courses.length) return '';
+    var day = parseDateOnly(dateStr);
+    if (!day) return '';
+    var occ = courseOccurrencesByDate(courses, semesterStart, day, day);
+    var items = occ[dateKey(day)] || [];
+    for (var i = 0; i < items.length; i++) {
+      var cs = minuteOf(items[i].start), ce = minuteOf(items[i].end);
+      if (cs === null || ce === null || ce <= cs) continue;
+      if (startMin < ce && endMin > cs) {
+        return '添加失败：与课程「' + (items[i].title || items[i].name || '课程') + '」（' + items[i].start + '–' + items[i].end +
+          '）时段冲突，课程优先级最高，不能在这段时间安排任务。请换个时间或调整课程。';
+      }
+    }
+    return '';
+  }
+
+  function taskInStudyWindow(day, startMin, endMin) {
+    var slots = loadSlots();
+    if (!slots.length) return true;
+    var d = parseDateOnly(day);
+    if (!d) return true;
+    var wd = weekdayIndex(d);
+    var ranges = slots.filter(function (s) { return parseInt(s.weekday, 10) === wd; })
+      .map(function (s) { return [minuteOf(s.start), minuteOf(s.end)]; })
+      .filter(function (r) { return r[0] !== null && r[1] !== null && r[1] > r[0]; });
+    if (!ranges.length) return true;
+    return ranges.some(function (r) { return r[0] <= startMin && endMin <= r[1]; });
+  }
+
+
+
+  function requestNotifyPermission() {
+    try {
+      if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+    } catch (e) {}
+  }
+
+  // 把提醒计划交给原生：切到后台后由原生按时间发通知并震动
+
+
+
+
+
+  function renderKeepScroll() {
+    var y = window.pageYOffset || document.documentElement.scrollTop || document.body.scrollTop || 0;
+    render();
+    function restore() { window.scrollTo(0, y); }
+    restore();
+    if (window.requestAnimationFrame) window.requestAnimationFrame(restore);
+    setTimeout(restore, 0);
+  }
+  function render() {
+    var html;
+    var keepY = window.pageYOffset || document.documentElement.scrollTop || 0;
+    if (state.page === 'tasks') html = renderTasks();
+    else if (state.page === 'courses') html = state.courseTimetableOpen ? renderTimetableSettings() : renderCourses();
+    else if (state.page === 'settings') html = renderSettings();
+    else html = renderHome();
+    view.innerHTML = html;
+    $$('.tab').forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-page') === state.page); });
+    updateAiPill();
+    if (state.page === 'courses') scrollCourseToday();
+    else if (keepY) { try { window.scrollTo(0, keepY); } catch (e) {} }
+  }
+
+  // ------------------------------------------------------------------ 校验
+  function validateTaskInput(data, now) {
+    var errors = [];
+    var title = String(data.title == null ? '' : data.title).replace(/\s+/g, ' ').trim();
+    if (!title) errors.push('请填写任务标题。');
+    else if (title.length < 2 || title.length > 40) errors.push('标题长度需为 2–40 个字。');
+    var subject = String(data.subject || '');
+    if (SUBJECTS.indexOf(subject) < 0) errors.push('请选择有效的科目。');
+    var kind = KINDS.indexOf(data.kind) >= 0 ? data.kind : 'homework';
+    var priority = PRIORITIES.indexOf(data.priority) >= 0 ? data.priority : 'medium';
+    var minutes = Math.round(Number(data.minutes));
+    if (!isFinite(minutes) || minutes < 10 || minutes > 480) errors.push('预计用时需在 10–480 分钟之间。');
+    else minutes = Math.round(minutes / 5) * 5;
+    var dl = parseDT(data.deadline);
+    var hasRange = false;
+    {
+      var rs = minuteOf(data.start), re = minuteOf(data.end);
+      hasRange = rs !== null && re !== null && re > rs;
+    }
+    if (!dl) errors.push('请选择日期。');
+    else if (!hasRange && dl.getTime() <= now.getTime()) errors.push('时间需要晚于当前时间。');
+    var notes = String(data.notes == null ? '' : data.notes).trim();
+    if (notes.length > 200) errors.push('备注不超过 200 字。');
+    var planStart = '', planEnd = '';
+    var rawS = String(data.start == null ? '' : data.start).trim(), rawE = String(data.end == null ? '' : data.end).trim();
+    if (rawS || rawE) {
+      var sm = minuteOf(rawS), em = minuteOf(rawE);
+      if (sm == null || em == null) errors.push('计划时间段格式应为 HH:MM。');
+      else if (em <= sm) errors.push('计划结束时间需要晚于开始时间。');
+      else { planStart = clockText(sm); planEnd = clockText(em); minutes = Math.max(10, Math.min(480, Math.round((em - sm) / 5) * 5)); }
+    }
+    return {
+      errors: errors,
+      cleaned: { title: title, subject: subject, kind: kind, priority: priority, minutes: minutes, deadline: dl ? fmtDT(dl) : '', notes: notes.slice(0, 200), start: planStart, end: planEnd }
+    };
+  }
+
+  // ------------------------------------------------------------------ 事件
+  // 长按状态圆圈 → 切换重要程度（高 → 中 → 低 → 高）
+  function applyPriority(id, priority, isCourse) {
+    if (isCourse) {
+      var key = String(id);
+      saveCourseState(key, { priority: priority });
+      var ctitle = key.split('|')[1] || '课程';
+      toast('「' + ctitle + '」重要程度改为' + (PRIORITY_LABELS[priority] || priority) + '。', 'success');
+    } else {
+      var found = setTaskPriority(id, priority);
+      if (!found) return;
+      toast('「' + found.title + '」重要程度改为' + (PRIORITY_LABELS[priority] || priority) + '。', 'success');
+    }
+    closeModal();
+    renderKeepScroll();
+  }
+
+  function openPriorityPicker(id, isCourse) {
+    var cur = 'medium', label = '';
+    if (isCourse) {
+      var statesC = loadCourseStates();
+      var cs = statesC[String(id)] && typeof statesC[String(id)] === 'object' ? statesC[String(id)] : {};
+      cur = cs.priority || 'medium';
+      label = String(id).split('|')[1] || '课程';
+    } else {
+      loadTasks().forEach(function (x) {
+        if (String(x.id) === String(id)) { cur = x.priority || 'medium'; label = x.title || ''; }
+      });
+    }
+    var btns = ['high', 'medium', 'low'].map(function (p) {
+      return '<button class="btn' + (p === cur ? ' primary' : '') + '" type="button" data-action="set-priority" data-id="' +
+        esc(id) + '" data-priority="' + p + '" data-course="' + (isCourse ? '1' : '0') + '">' + esc(PRIORITY_LABELS[p] || p) + '</button>';
+    }).join('');
+    openModal('<h3>选择重要程度</h3><div class="sheet-sub">' + esc(label) + '</div>' +
+      '<div class="btn-row">' + btns + '<button class="btn" type="button" data-action="close-modal">取消</button></div>');
+  }
+
+  function openRescheduleModal(id, isCourse) {
+    if (isCourse) { toast('课程时间由课表决定，如需调整请在「设置 → 上课时间」修改。'); return; }
+    var t = null;
+    loadTasks().forEach(function (x) { if (String(x.id) === String(id)) t = x; });
+    if (!t) return;
+    state.reschedId = String(id);
+    var dl = parseDT(t.deadline) || new Date();
+    var startVal = t.start || clockText(Math.max(0, (dl.getHours() * 60 + dl.getMinutes()) - 60));
+    var endVal = t.end || clockText(dl.getHours() * 60 + dl.getMinutes());
+    openModal('<h3>重新安排时间</h3><div class="sheet-sub">' + esc(t.title || '') + '</div>' +
+      '<form id="reschedule-form" class="form-stack" novalidate>' +
+      '<div class="field"><label for="rs-date">日期</label><input id="rs-date" type="date" value="' + dateKey(dl) + '"></div>' +
+      '<div class="field-row"><div class="field"><label for="rs-start">开始</label><input id="rs-start" type="time" value="' + esc(startVal) + '"></div>' +
+      '<div class="field"><label for="rs-end">结束</label><input id="rs-end" type="time" value="' + esc(endVal) + '"></div></div>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">保存新时间</button>' +
+      '<button class="btn" type="button" data-action="close-modal">取消</button></div></form>');
+  }
+
+  function changePriority(id, isCourse) {
+    openPriorityPicker(id, isCourse);
+  }
+  var longPressTimer = null, longPressStart = { x: 0, y: 0 };
+  window.__suppressClick = false;
+  document.addEventListener('pointerdown', function (event) {
+    var statusEl = event.target.closest ? event.target.closest('.dt-status[data-action="task-status"]') : null;
+    var titleEl = event.target.closest ? event.target.closest('.dt-block-title') : null;
+    var blockEl = event.target.closest ? event.target.closest('.dt-block') : null;
+    if (!statusEl && !(titleEl && blockEl)) return;
+    clearTimeout(longPressTimer);
+    window.__suppressClick = false;
+    var id = statusEl ? statusEl.getAttribute('data-id') : (blockEl ? blockEl.getAttribute('data-id') : '');
+    var isCourse = statusEl ? statusEl.getAttribute('data-course') === '1' : (blockEl ? blockEl.getAttribute('data-course') === '1' : false);
+    var onTitle = !statusEl && !!titleEl;
+    longPressStart.x = event.clientX; longPressStart.y = event.clientY;
+    longPressTimer = setTimeout(function () {
+      longPressTimer = null;
+      window.__suppressClick = true;
+      if (onTitle) openRescheduleModal(id, isCourse);
+      else openPriorityPicker(id, isCourse);
+    }, 550);
+  }, true);
+  ['pointerup', 'pointercancel', 'pointerleave', 'pointerout'].forEach(function (evt) {
+    document.addEventListener(evt, function () {
+      if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+    }, true);
+  });
+  // 手指轻微移动不算取消；只有明显移动（>10px）才取消长按
+  document.addEventListener('pointermove', function (event) {
+    if (!longPressTimer || event.clientX == null) return;
+    if (Math.abs(event.clientX - longPressStart.x) > 10 || Math.abs(event.clientY - longPressStart.y) > 10) {
+      clearTimeout(longPressTimer); longPressTimer = null;
+    }
+  }, true);
+  // 长按后阻止系统上下文菜单
+  document.addEventListener('contextmenu', function (event) {
+    if (event.target.closest && event.target.closest('.dt-status')) event.preventDefault();
+  });
+  document.addEventListener('click', function (event) {
+    var el = event.target.closest ? event.target.closest('[data-action]') : null;
+    if (!el) return;
+    var action = el.getAttribute('data-action');
+    var id = el.getAttribute('data-id');
+
+    if (action === 'close-modal') {
+      if (event.target === el) closeModal();
+      return;
+    }
+    if (action === 'goto-add') { state.page = 'tasks'; state.showAddForm = true; render(); return; }
+    if (action === 'task-form-clear') {
+      state.drafts = []; state.taskForm = null; state.showAddForm = false;
+      toast('已清空刚才填写的内容。');
+      render();
+      return;
+    }
+    if (action === 'copy-conflict-text') {
+      copyToClipboard(state.conflictText || '');
+      toast('已复制，可直接粘贴给 AI 重新安排任务时间。', 'success');
+      return;
+    }
+
+    if (action === 'confirm-task-delete') {
+      deleteTask(id);
+      closeModal();
+      toast('已删除任务。');
+      if (state.page === 'tasks') refreshTaskView(); else render();
+      return;
+    }
+    if (action === 'toggle-vibrate') {
+      var tPrefs = loadTimerPrefs();
+      var savedVib = saveTimerPrefs({ vibrate: !tPrefs.vibrate });
+      toast('手机震动提醒已' + (savedVib.vibrate ? '开启' : '关闭') + '。', 'success');
+      render();
+      return;
+    }
+    if (action === 'clear-key') {
+      var s = getSettings(); s.deepseekKey = ''; saveSettings(s);
+      toast('已清除本机 AI Key。');
+      render();
+      return;
+    }
+    if (action === 'course-open-login') {
+      var urlEl0 = document.getElementById('course-url');
+      var targetUrl = urlEl0 ? urlEl0.value.trim() : (state.courseUrl || '');
+      if (!/^https?:\/\//i.test(targetUrl)) { toast('请先填写课程表网址。', 'warning'); return; }
+      state.courseUrl = targetUrl;
+      if (window.AndroidBridge && window.AndroidBridge.openCourseLogin) window.AndroidBridge.openCourseLogin(targetUrl);
+      else window.open(targetUrl, '_blank');
+      return;
+    }
+    if (action === 'course-fetch' || action === 'course-parse-text') {
+      clearToasts();
+      var urlEl = document.getElementById('course-url'), txtEl = document.getElementById('course-text');
+      state.courseUrl = urlEl ? urlEl.value.trim() : (state.courseUrl || '');
+      state.courseText = txtEl ? txtEl.value : (state.courseText || '');
+      var pasted = String(state.courseText || '').trim();
+      if (action === 'course-parse-text' && !pasted) { toast('请先把课表文字 / 表格粘贴到文本框里。', 'warning'); return; }
+      if (action === 'course-fetch' && !state.courseUrl && !pasted) { toast('请先填写课程表网址，或把课表文字粘贴到下面的文本框里。', 'warning'); return; }
+      var useUrl = action === 'course-fetch' && !!state.courseUrl;
+      state.coursePreview = null;
+      state.courseBusy = useUrl ? '正在抓取并识别课程…' : '正在识别课程…';
+      state.courseInputLabel = useUrl ? ('从网址抓取的网页文本：' + state.courseUrl) : '用户粘贴的课表文字';
+      render();
+      showAiMask('AI 正在抓取并识别课程信息…');
+      var job = useUrl
+        ? getTextUrl(state.courseUrl, getSettings().timeoutMs || 15000).then(function (html) {
+            var plain = stripHtmlToText(html);
+            if (plain.length < 8) throw 'empty';
+            return extractCoursesFromText(plain);
+          })
+        : extractCoursesFromText(pasted);
+      job.then(function (res) {
+        state.courseBusy = '';
+        hideAiMask();
+        if (res.courses && res.courses.length) {
+          state.coursePreview = res; if (res.message) toast(res.message, 'info'); render();
+          setTimeout(function () {
+            var box = document.querySelector('.course-preview');
+            if (box && box.scrollIntoView) { try { box.scrollIntoView({ block: 'center' }); } catch (e) {} }
+          }, 80);
+        }
+        else if (useUrl && res.message === LOGIN_PAGE_MESSAGE && window.AndroidBridge && window.AndroidBridge.openCourseLogin) {
+          toast('需要登录：已打开应用内教务页，登录进入课表后点「抓取当前页」。', 'info');
+          render();
+          window.AndroidBridge.openCourseLogin(state.courseUrl);
+        }
+        else { toast(res.message || '没有识别到课程。', 'warning'); render(); }
+      }).catch(function (err) {
+        state.courseBusy = '';
+        hideAiMask();
+        var msg = '抓取网页失败，请检查网址后重试，或把课表文字粘贴到下面提取。';
+        if (err === 'bad_url') msg = '网址需要以 http:// 或 https:// 开头，例如 https://jw.example.edu.cn/kebiao';
+        else if (err === 'timeout') msg = '抓取网页超时，请检查网络或稍后再试。';
+        else if (err === 'network') msg = '无法访问该网址（网络不可达、域名错误，或该网站不允许跨域抓取）。请把课表文字复制到下面再提取。';
+        else if (err === 'empty') msg = '网页内容为空（可能需要登录或由脚本动态渲染）。请把课表文字复制到下面再提取。';
+        else if (typeof err === 'string' && err.indexOf('http:') === 0) msg = '网页返回错误（HTTP ' + err.slice(5) + '），无法抓取。请确认网址能正常打开。';
+        toast(msg, 'warning');
+        render();
+      });
+      return;
+    }
+    if (action === 'course-import') {
+      var prevCourses = (state.coursePreview && state.coursePreview.courses) || [];
+      if (!prevCourses.length) return;
+      var semStore = loadSemesters();
+      var pickedSem = (document.getElementById('course-import-sem') || {}).value || semStore.currentId;
+      var sem = null;
+      for (var si = 0; si < semStore.list.length; si++) {
+        if (String(semStore.list[si].id) === String(pickedSem)) sem = semStore.list[si];
+      }
+      if (!sem) sem = currentSemester();
+      var sid = String(sem.id);
+      var others = loadCourses().filter(function (c) { return String(c.semesterId || '') !== sid; });
+      var mine = loadCourses().filter(function (c) { return String(c.semesterId || '') === sid; });
+      var periodTimes = timetablePeriods(loadTimetable());
+      var tagged = normalizeCourses(prevCourses, periodTimes).map(function (c) { return copyCourse(c, sid); });
+      var merged = normalizeCourses(mine.concat(tagged), periodTimes);
+      saveCourses(others.concat(merged));
+      // 课程优先级最高：与课程时段冲突的任务被挤掉
+      var conflicts = courseTaskConflicts(merged, loadTasks(), sem.startDate);
+      if (conflicts.length) {
+        var killed = {};
+        conflicts.forEach(function (c) { killed[String(c.id)] = 1; });
+        saveTasks(loadTasks().filter(function (t) { return !killed[String(t.id)]; }));
+      }
+      state.coursePreview = null;
+      toast('已导入 ' + prevCourses.length + ' 节课程到学期「' + sem.name + '」，该学期共 ' + merged.length + ' 节。' +
+        (conflicts.length ? ' 已移出 ' + conflicts.length + ' 个与课程冲突的任务。' : ''), 'success');
+      render();
+      if (conflicts.length) showConflictModal(conflicts);
+      return;
+    }
+    if (action === 'course-discard') { state.coursePreview = null; render(); return; }
+    if (action === 'course-clear') {
+      var csem = currentSemester();
+      openModal('<h3>清空当前学期课程？</h3><div class="sheet-sub">将移除学期「' + esc(csem.name) + '」名下的全部课程，不影响其他学期与任务。</div><div class="btn-row"><button class="btn danger" type="button" data-action="confirm-course-clear">确认清空</button><button class="btn" type="button" data-action="close-modal">取消</button></div>');
+      return;
+    }
+    if (action === 'confirm-course-clear') {
+      var csem2 = currentSemester(), csid = String(csem2.id);
+      saveCourses(loadCourses().filter(function (c) { return String(c.semesterId || '') !== csid; }));
+      state.coursePreview = null; closeModal(); toast('已清空学期「' + csem2.name + '」的课程表。', 'success'); render(); return;
+    }
+    if (action === 'timetable-open') {
+      state.timetableDraft = loadTimetable(); state.timetableErrors = []; state.courseTimetableOpen = true;
+      render(); return;
+    }
+    if (action === 'timetable-back') {
+      state.courseTimetableOpen = false; state.timetableDraft = null; state.timetableErrors = [];
+      render(); window.scrollTo(0, 0); return;
+    }
+    if (action === 'timetable-regenerate') {
+      syncTimetableDraftFromDom();
+      state.timetableDraft = regenerateTimetable(state.timetableDraft);
+      state.timetableErrors = []; renderKeepScroll(); toast('已按当前上课 / 课间时长重排各节时间。'); return;
+    }
+    if (action === 'tt-count-dec' || action === 'tt-count-inc') {
+      syncTimetableDraftFromDom();
+      var td = state.timetableDraft, tsi = parseInt(el.getAttribute('data-si'), 10);
+      if (td && td.sections && td.sections[tsi]) {
+        var curCount = (td.sections[tsi].periods || []).length;
+        var want = Math.max(0, Math.min(TIMETABLE_MAX_PER_SECTION, curCount + (action === 'tt-count-inc' ? 1 : -1)));
+        td.sections[tsi] = resizeTimetableSection(td.sections[tsi], want,
+          ttInt(td.class_minutes, 45, TIMETABLE_CLASS_RANGE[0], TIMETABLE_CLASS_RANGE[1]),
+          ttInt(td.break_minutes, 10, TIMETABLE_BREAK_RANGE[0], TIMETABLE_BREAK_RANGE[1]));
+        state.timetableErrors = [];
+      }
+      renderKeepScroll(); return;
+    }
+    if (action === 'timetable-save') {
+      syncTimetableDraftFromDom();
+      var terr = validateTimetable(state.timetableDraft);
+      if (terr.length) { state.timetableErrors = terr; renderKeepScroll(); toast(terr[0], 'warning'); return; }
+      var oldTt = loadTimetable(), oldPeriods = timetablePeriods(oldTt), newPeriods = timetablePeriods(state.timetableDraft);
+      var beforeCourses = loadCourses();
+      var savedTt = saveTimetable(state.timetableDraft);
+      var changedCourses = 0;
+      if (JSON.stringify(oldPeriods) !== JSON.stringify(newPeriods)) {
+        var afterCourses = remapCoursesToTimetable(beforeCourses, oldTt, savedTt);
+        afterCourses.forEach(function (c, i) {
+          if (beforeCourses[i] && (c.start !== beforeCourses[i].start || c.end !== beforeCourses[i].end)) changedCourses += 1;
+        });
+        writeStore(KEYS.courses, normalizeCourses(afterCourses, newPeriods));
+      }
+      state.courseTimetableOpen = false; state.timetableDraft = null; state.timetableErrors = [];
+      toast('已保存时间表「' + savedTt.name + '」，共 ' + timetablePeriods(savedTt).length + ' 节课。' +
+        (changedCourses ? '已同步更新 ' + changedCourses + ' 节课程时间。' : ''), 'success');
+      render(); window.scrollTo(0, 0); return;
+    }
+    if (action === 'course-week-prev' || action === 'course-week-next') {
+      var semW = currentSemester(), infoW = weekInfo(semW.startDate, new Date());
+      var curW = Math.max(1, parseInt(infoW.week, 10) || 1), wmax = COURSE_WEEK_MAX;
+      semesterCourses(semW.id).forEach(function (c) { var we = parseInt(c.week_end, 10) || 16; if (we > wmax) wmax = we; });
+      if (curW > wmax) wmax = curW;
+      var selW = state.courseWeek == null ? curW : (parseInt(state.courseWeek, 10) || curW);
+      selW = Math.max(1, Math.min(wmax, selW + (action === 'course-week-next' ? 1 : -1)));
+      state.courseWeek = selW === curW ? null : selW;
+      render(); window.scrollTo(0, 0); return;
+    }
+    if (action === 'course-week-today') { state.courseWeek = null; render(); window.scrollTo(0, 0); return; }
+    if (action === 'semester-open') { openSemesterModal(false); return; }
+    if (action === 'course-settings') {
+      openModal('<h3>课程设置</h3>' +
+        '<div class="btn-row"><button class="btn" type="button" data-action="settings-timetable">上课时间</button>' +
+        '<button class="btn" type="button" data-action="settings-semester">学期管理</button>' +
+        '<button class="btn" type="button" data-action="close-modal">关闭</button></div>');
+      return;
+    }
+    if (action === 'settings-timetable') {
+      closeModal();
+      state.timetableDraft = loadTimetable(); state.timetableErrors = []; state.courseTimetableOpen = true;
+      render(); return;
+    }
+    if (action === 'settings-semester') {
+      closeModal();
+      openSemesterModal(false);
+      return;
+    }
+    if (action === 'semester-delete-cancel') { openSemesterModal(false); return; }
+    if (action === 'semester-delete') {
+      openSemesterModal(true);
+      return;
+    }
+    if (action === 'confirm-semester-delete') {
+      var dstore = loadSemesters(), cur = currentSemester();
+      var remain = dstore.list.filter(function (s) { return s.id !== cur.id; });
+      saveCourses(loadCourses().filter(function (c) { return String(c.semesterId || '') !== String(cur.id); }));
+      if (!remain.length) remain = [{ id: 's' + Date.now(), name: '当前学期', startDate: defaultSemesterStart() }];
+      saveSemesters({ currentId: remain[0].id, list: remain });
+      state.courseWeek = null;
+      closeModal(); toast('已删除学期「' + cur.name + '」。', 'success'); render(); return;
+    }
+    if (action === 'clear-data') {
+      openModal('<h3>清空本机数据？</h3><div class="sheet-sub">将清空本机的全部任务、可支配时段、课程表与学期；AI 设置与上课时间表会保留。此操作不可撤销。</div>' +
+        '<div class="btn-row"><button class="btn danger" type="button" data-action="confirm-clear">确认清空</button>' +
+        '<button class="btn" type="button" data-action="close-modal">取消</button></div>');
+      return;
+    }
+    if (action === 'confirm-clear') {
+      writeStore(KEYS.tasks, []);
+      writeStore(KEYS.slots, []);
+      writeStore(KEYS.courses, []);
+      writeStore(KEYS.semesters, null);
+      savePlanObj(null);
+      state.drafts = [];
+      state.coursePreview = null;
+      closeModal();
+      toast('已清空全部任务、可支配时段、课程表与学期。', 'success');
+      render();
+      return;
+    }
+    if (action === 'slot-delete') {
+      saveSlots(loadSlots().filter(function (x) { return String(x.id) !== String(id); }));
+      toast('已删除该可支配时段。');
+      render();
+      return;
+    }
+    if (action === 'plan-clear') {
+      savePlanObj(null);
+      toast('已清除当前计划。');
+      render();
+      return;
+    }
+    if (action === 'nl-parse') {
+      clearToasts();
+      var input = document.getElementById(el.getAttribute('data-target'));
+      var text = input ? input.value : '';
+      if (String(text).trim().length < 2) { toast('先写一句话，例如：明天下午三点前交英语作文，大概 40 分钟', 'warning'); return; }
+      if (state.busy === 'parse') return;
+      state.busy = 'parse';
+      el.disabled = true;
+      el.textContent = '解析中…';
+      showAiMask('AI 正在解析并计算时间…');
+      aiParseTaskText(text).then(function (res) {
+        state.busy = '';
+        hideAiMask();
+        if (!res.ok) { toast(res.message || '没看懂，请换个说法。', 'warning'); render(); return; }
+        var drafts = res.drafts && res.drafts.length ? res.drafts : (res.draft ? [res.draft] : []);
+        var nowP = nowDT();
+        var existing = loadTasks();
+        var cleanedList = [], errs = [];
+        for (var di = 0; di < drafts.length; di++) {
+          var d = drafts[di];
+          var result = validateTaskInput({
+            title: d.title, subject: d.subject, kind: d.kind, priority: d.priority, minutes: d.minutes, deadline: d.deadline,
+            notes: '', start: d.start || '', end: d.end || ''
+          }, nowP);
+          if (result.errors.length) { result.errors.forEach(function (e) { errs.push((drafts.length > 1 ? '任务 ' + (di + 1) + '：' : '') + e); }); }
+          else cleanedList.push(result.cleaned);
+        }
+        if (!errs.length) {
+          for (var wi = 0; wi < cleanedList.length; wi++) {
+            var wt = cleanedList[wi];
+            var ws = minuteOf(wt.start), we = minuteOf(wt.end);
+            if (ws !== null && we !== null && we > ws && !taskInStudyWindow(wt.deadline.slice(0, 10), ws, we)) {
+              errs.push((cleanedList.length > 1 ? '任务 ' + (wi + 1) + '：' : '') +
+                '该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。');
+            }
+          }
+        }
+        if (!errs.length) {
+          var semParse = currentSemester();
+          var parseCourses = semesterCourses(semParse.id);
+          for (var ci2 = 0; ci2 < cleanedList.length; ci2++) {
+            var ct = cleanedList[ci2];
+            var cs2 = minuteOf(ct.start), ce2 = minuteOf(ct.end);
+            if (cs2 === null || ce2 === null || ce2 <= cs2) continue;
+            var cnote = taskCourseConflict(parseCourses, semParse.startDate, ct.deadline.slice(0, 10), cs2, ce2);
+            if (cnote) errs.push((cleanedList.length > 1 ? '任务 ' + (ci2 + 1) + '：' : '') + cnote);
+          }
+        }
+        if (!errs.length) {
+          for (var ci = 0; ci < cleanedList.length; ci++) {
+            var cf = findSlotConflict(cleanedList[ci], [], cleanedList.slice(0, ci));
+            if (cf) errs.push((cleanedList.length > 1 ? '任务 ' + (ci + 1) + '：' : '') + slotConflictMessage(cleanedList[ci].deadline.slice(0, 10), cf));
+          }
+        }
+        if (!errs.length) {
+          for (var ce = 0; ce < cleanedList.length; ce++) {
+            var cf2 = findSlotConflict(cleanedList[ce], existing);
+            if (cf2) errs.push(slotConflictMessage(cleanedList[ce].deadline.slice(0, 10), cf2));
+          }
+        }
+        if (errs.length) {
+          state.drafts = drafts; state.page = 'tasks'; state.showAddForm = true;
+          toast(errs[0], 'warning');
+          render();
+          return;
+        }
+        var created = cleanedList.map(function (c) { return addTask(c); });
+        state.drafts = []; state.showAddForm = false; state.page = 'tasks';
+        var first = created.slice().sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; })[0];
+        if (first && first.deadline) {
+          var dlNew = parseDT(first.deadline);
+          if (dlNew) { state.calYear = dlNew.getFullYear(); state.calMonth = dlNew.getMonth() + 1; state.calDay = dateKey(dlNew); }
+        }
+        toast((res.mode === 'ai' ? 'AI 已解析并保存 ' : '已解析并保存 ') + created.length + ' 条任务' +
+          (created.length > 1 ? '，已定位到最早截止日。' : '「' + created[0].title + '」。'), res.mode === 'ai' ? 'success' : 'info');
+        render();
+      });
+      return;
+    }
+    if (action === 'plan-generate') {
+      if (state.busy === 'plan') return;
+      state.busy = 'plan';
+      el.disabled = true;
+      el.textContent = '正在排程…';
+      var now = nowDT();
+      var prefs = loadPrefs();
+      var studyIn = parseInt((document.getElementById('plan-study') || {}).value, 10);
+      var restIn = parseInt((document.getElementById('plan-rest') || {}).value, 10);
+      if (studyIn >= 10) {
+        prefs = { study: studyIn, rest: restIn >= 0 ? restIn : prefs.rest };
+        savePrefs(prefs.study, prefs.rest);
+      }
+      var semPlan = currentSemester();
+      showAiMask('AI 正在计算时间并生成计划…');
+      aiPlanSchedule(loadTasks(), loadSlots(), now, state.horizon, prefs.study, prefs.rest, semesterCourses(semPlan.id), semPlan.startDate).then(function (result) {
+        state.busy = '';
+        hideAiMask();
+        var plan = {
+          createdAt: fmtDT(new Date()), mode: result.mode || 'rule', horizonDays: result.horizonDays || state.horizon,
+          summary: result.summary || '', blocks: result.blocks || [], warnings: result.warnings || [],
+          fallbackReason: result.fallbackReason || '', fallbackMessage: result.fallbackMessage || '',
+          studyMinutes: result.studyMinutes || prefs.study, restMinutes: result.restMinutes || prefs.rest
+        };
+        if (result.mode === 'empty') {
+          toast('没有未完成的任务，无需排程。', 'warning');
+          render();
+          return;
+        }
+        if (result.mode !== 'ai' && result.fallbackMessage) plan.summary = String(result.fallbackMessage);
+        savePlanObj(plan);
+        if (result.mode === 'ai') toast('AI 排程完成：' + plan.blocks.length + ' 个学习块，共 ' + fmtMin(result.scheduledMinutes || 0) + '。', 'success');
+        render();
+      }).catch(function () {
+        state.busy = '';
+        hideAiMask();
+        toast('生成计划失败，请稍后重试。', 'warning');
+        render();
+      });
+      return;
+    }
+  });
+
+  document.addEventListener('input', function (event) {
+    var el = event.target;
+    if (!el || !el.getAttribute) return;
+    var key = el.getAttribute('data-draft');
+    if (!key) return;
+    if (!state.taskForm) state.taskForm = {};
+    state.taskForm[key] = el.value;
+  });
+
+  document.addEventListener('change', function (event) {
+    var el = event.target;
+    if (el && el.getAttribute && el.getAttribute('data-action') === 'timer-pick') {
+      var id = el.getAttribute('data-id');
+      var picked = (state.timerPick || []).map(String);
+      var idx = picked.indexOf(String(id));
+      if (el.checked && idx < 0) picked.push(String(id));
+      if (!el.checked && idx >= 0) picked.splice(idx, 1);
+      state.timerPick = picked;
+      return;
+    }
+    if (el && el.id === 'course-week-select') {
+      var w = parseInt(el.value, 10) || 1, sem = currentSemester(), info = weekInfo(sem.startDate, new Date());
+      var cur = Math.max(1, parseInt(info.week, 10) || 1);
+      state.courseWeek = w === cur ? null : w;
+      render(); window.scrollTo(0, 0);
+    }
+  });
+
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (!form || !form.id) return;
+    event.preventDefault();
+
+    if (form.id === 'bd-form') {
+      if (state.busy === 'breakdown') return;
+      var goal = String((document.getElementById('bd-goal') || {}).value || '').trim();
+      var subject = (document.getElementById('bd-subject') || {}).value || SUBJECTS[0];
+      var kind = (document.getElementById('bd-kind') || {}).value || 'homework';
+      var minutes = parseInt((document.getElementById('bd-minutes') || {}).value, 10);
+      var bdate = (document.getElementById('bd-date') || {}).value || '';
+      var btime = (document.getElementById('bd-time') || {}).value || '22:00';
+      var bdErrBox = document.getElementById('bd-form-error');
+      var bdFormErrs = [];
+      if (goal.length < 2) bdFormErrs.push('请先写下要拆解的大任务（至少 2 个字）。');
+      if (!(minutes >= 30 && minutes <= 480)) bdFormErrs.push('总时长需要在 30–480 分钟之间。');
+      var dlDt = parseDT(bdate + ' ' + btime);
+      if (!dlDt) bdFormErrs.push('请选择截止日期与时间。');
+      else if (dlDt.getTime() <= new Date().getTime()) bdFormErrs.push('截止时间需要晚于当前时间。');
+      if (bdFormErrs.length) {
+        if (bdErrBox) bdErrBox.innerHTML = '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
+          bdFormErrs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+        return;
+      }
+      state.bdForm = { goal: goal, subject: subject, kind: kind, minutes: minutes, date: bdate, time: btime };
+      state.busy = 'breakdown';
+      state.page = 'tasks'; state.showAddForm = true;
+      render();
+      aiBreakdown(goal, minutes, kind).then(function (res) {
+        state.busy = '';
+        state.breakdown = {
+          goal: goal, subject: subject, kind: kind, totalMinutes: Math.max(30, Math.min(480, minutes)),
+          deadline: fmtDT(dlDt), mode: res.mode, fallbackMessage: res.fallbackMessage || '', subtasks: res.subtasks || []
+        };
+        state.page = 'tasks'; state.showAddForm = true;
+        render();
+        var bdEl = document.querySelector('.bd-wrap');
+        if (bdEl && bdEl.scrollIntoView) {
+          try { bdEl.scrollIntoView({ block: 'start' }); window.scrollBy(0, -96); } catch (e) {}
+        }
+      });
+      return;
+    }
+
+    if (form.id === 'task-form') {
+      var drafts = state.drafts || [];
+      var multi = drafts.length > 1;
+      var count = drafts.length ? drafts.length : 1;
+      var now = new Date();
+      var errs = [], cleanedList = [];
+      for (var di = 0; di < count; di++) {
+        var sfx = multi ? '-' + di : '';
+        var readVal = function (id) { var el = document.getElementById(id + sfx); return el ? el.value : ''; };
+        var startRaw = readVal('tf-start') || '00:00', endRaw = readVal('tf-end') || '00:00';
+        var sm2 = minuteOf(startRaw), em2 = minuteOf(endRaw);
+        if (sm2 === null || em2 === null || em2 <= sm2) {
+          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + '请选择有效的时间段（开始早于结束）。');
+          continue;
+        }
+        var dayKey2 = readVal('tf-date') || dateKey(new Date());
+        if (!taskInStudyWindow(dayKey2, sm2, em2)) {
+          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + '该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。');
+          continue;
+        }
+        var semNow = currentSemester();
+        var courseNote = taskCourseConflict(semesterCourses(semNow.id), semNow.startDate, dayKey2, sm2, em2);
+        if (courseNote) {
+          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + courseNote);
+          continue;
+        }
+        var result = validateTaskInput({
+          title: readVal('tf-title'), subject: SUBJECTS[0], kind: 'homework', priority: 'medium',
+          minutes: Math.max(10, Math.min(480, em2 - sm2)), deadline: dayKey2 + ' ' + endRaw, notes: '',
+          start: startRaw, end: endRaw
+        }, now);
+        if (result.errors.length) {
+          var prefix = multi ? '任务 ' + (di + 1) + '：' : '';
+          result.errors.forEach(function (e) { errs.push(prefix + e); });
+        } else {
+          cleanedList.push(result.cleaned);
+        }
+      }
+      for (var k = 0; k < cleanedList.length; k++) {
+        var cfm = findSlotConflict(cleanedList[k], [], cleanedList.slice(0, k));
+        if (cfm) errs.push((cleanedList.length > 1 ? '任务 ' + (k + 1) + '：' : '') + slotConflictMessage(cleanedList[k].deadline.slice(0, 10), cfm));
+      }
+      if (!errs.length) {
+        var existingTasks = loadTasks();
+        for (var m = 0; m < cleanedList.length; m++) {
+          var cfm2 = findSlotConflict(cleanedList[m], existingTasks);
+          if (cfm2) errs.push(slotConflictMessage(cleanedList[m].deadline.slice(0, 10), cfm2));
+        }
+      }
+      var errBox = document.getElementById('task-form-error');
+      if (errs.length) {
+        if (errBox) errBox.innerHTML = '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
+          errs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+        return;
+      }
+      var createdList = cleanedList.map(function (c) { return addTask(c); });
+      state.drafts = [];
+      state.taskForm = null;
+      state.showAddForm = false;
+      var first = createdList.slice().sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; })[0];
+      if (first && first.deadline) {
+        var dlNew = parseDT(first.deadline);
+        if (dlNew) { state.calYear = dlNew.getFullYear(); state.calMonth = dlNew.getMonth() + 1; state.calDay = dateKey(dlNew); }
+      }
+      state.page = 'tasks';
+      toast(createdList.length > 1 ? '已添加 ' + createdList.length + ' 条任务，已在日历中定位到最早截止日。'
+        : '已添加任务「' + cleanedList[0].title + '」，已在日历中定位到它的截止日。', 'success');
+      render();
+      return;
+    }
+
+    if (form.id === 'reschedule-form') {
+      var rsDate = String((document.getElementById('rs-date') || {}).value || '').slice(0, 10);
+      var rsS = String((document.getElementById('rs-start') || {}).value || '');
+      var rsE = String((document.getElementById('rs-end') || {}).value || '');
+      var rsSm = minuteOf(rsS), rsEm = minuteOf(rsE);
+      if (!rsDate || rsSm === null || rsEm === null || rsEm <= rsSm) { toast('请选择有效的日期与时间段。', 'warning'); return; }
+      if (!taskInStudyWindow(rsDate, rsSm, rsEm)) {
+        toast('该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。', 'warning');
+        return;
+      }
+      var semRs = currentSemester();
+      var rsNote = taskCourseConflict(semesterCourses(semRs.id), semRs.startDate, rsDate, rsSm, rsEm);
+      if (rsNote) { toast(rsNote, 'warning'); return; }
+      var rsTitle = '', rsChanged = false;
+      var rsList = loadTasks();
+      rsList.forEach(function (x) {
+        if (String(x.id) === String(state.reschedId)) {
+          x.start = rsS; x.end = rsE;
+          x.deadline = rsDate + ' ' + rsE;
+          x.minutes = Math.max(10, Math.min(480, rsEm - rsSm));
+          rsTitle = x.title || '';
+          rsChanged = true;
+        }
+      });
+      if (rsChanged) saveTasks(rsList);
+      closeModal();
+      toast('已把「' + rsTitle + '」重新安排到 ' + rsDate + ' ' + rsS + '–' + rsE + '。', 'success');
+      renderKeepScroll();
+      return;
+    }
+
+    if (form.id === 'slot-form') {
+      var day = parseInt((document.getElementById('sl-day') || {}).value, 10);
+      var start = (document.getElementById('sl-start') || {}).value || '';
+      var end = (document.getElementById('sl-end') || {}).value || '';
+      var errs = [];
+      var sm = minuteOf(start), em = minuteOf(end);
+      if (!(day >= 0 && day <= 6)) errs.push('请选择星期。');
+      if (sm === null) errs.push('请填写开始时间（HH:MM）。');
+      if (em === null) errs.push('请填写结束时间（HH:MM）。');
+      if (sm !== null && em !== null) {
+        if (em <= sm) errs.push('结束时间需要晚于开始时间。');
+        else if (em - sm < 20) errs.push('单个时段至少 20 分钟。');
+      }
+      if (!errs.length) {
+        var overlap = loadSlots().some(function (s) {
+          if (parseInt(s.weekday, 10) !== day) return false;
+          var s1 = minuteOf(s.start), e1 = minuteOf(s.end);
+          return s1 !== null && e1 !== null && sm < e1 && s1 < em;
+        });
+        if (overlap) errs.push(WEEKDAYS[day] + ' 的 ' + clockText(sm) + '–' + clockText(em) + ' 与已有可支配时段重叠，未添加。');
+      }
+      var slotErr = document.getElementById('slot-form-error');
+      if (errs.length) {
+        if (slotErr) slotErr.innerHTML = '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
+          errs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+        return;
+      }
+      var slots = loadSlots();
+      slots.push({ id: nextId(slots), weekday: day, start: clockText(sm), end: clockText(em) });
+      saveSlots(slots);
+      toast('已添加可支配时段：' + WEEKDAYS[day] + ' ' + clockText(sm) + '–' + clockText(em) + '。', 'success');
+      render();
+      return;
+    }
+
+    if (form.id === 'semester-switch-form') {
+      var pick = (document.getElementById('semester-select') || {}).value || '';
+      var st2 = loadSemesters();
+      if (pick && st2.list.some(function (s) { return s.id === pick; })) {
+        saveSemesters({ currentId: pick, list: st2.list });
+        var chosen = currentSemester();
+        state.courseWeek = null;
+        closeModal();
+        toast('已切换到学期「' + chosen.name + '」。', 'success');
+      }
+      render();
+      return;
+    }
+    if (form.id === 'semester-new-form') {
+      var nm = String((document.getElementById('sem-name') || {}).value || '').trim().slice(0, 20) || '新学期';
+      var stDate = String((document.getElementById('sem-start') || {}).value || '').slice(0, 10) || defaultSemesterStart();
+      var st3 = loadSemesters();
+      var fresh = { id: 's' + Date.now(), name: nm, startDate: stDate };
+      st3.list.push(fresh);
+      saveSemesters({ currentId: fresh.id, list: st3.list });
+      state.courseWeek = null;
+      closeModal();
+      toast('已创建学期「' + fresh.name + '」（第 1 周从 ' + fresh.startDate + ' 开始）并切换到该学期。', 'success');
+      render();
+      return;
+    }
+    if (form.id === 'semester-edit-form') {
+      var estore = loadSemesters(), ecur = currentSemester();
+      var enm = String((document.getElementById('sem-edit-name') || {}).value || '').trim().slice(0, 20) || ecur.name;
+      var esd = String((document.getElementById('sem-edit-start') || {}).value || '').slice(0, 10) || ecur.startDate;
+      estore.list = estore.list.map(function (s) { return s.id === ecur.id ? { id: s.id, name: enm, startDate: esd } : s; });
+      saveSemesters(estore);
+      state.courseWeek = null;
+      closeModal();
+      toast('已更新学期「' + enm + '」。', 'success');
+      render();
+      return;
+    }
+    if (form.id === 'settings-form') {
+      var key = ((document.getElementById('set-key') || {}).value || '').trim();
+      var base = ((document.getElementById('set-base') || {}).value || '').trim() || 'https://api.deepseek.com';
+      var model = ((document.getElementById('set-model') || {}).value || '').trim() || 'deepseek-chat';
+      var timeoutSec = Number((document.getElementById('set-timeout') || {}).value) || 25;
+      saveSettings({ deepseekKey: key, base: base.replace(/\/+$/, ''), model: model, timeoutMs: Math.max(8000, Math.min(60000, timeoutSec * 1000)) });
+      toast(key ? 'AI 设置已保存：将以 DeepSeek 为主路径。' : 'AI 设置已保存：当前为本地规则模式。', 'success');
+      render();
+      return;
+    }
+  });
+
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') closeModal();
+  });
+
+  // Android 返回键：先关闭弹层，再回到首页
+  window.__onAndroidBack = function () {
+    if (document.getElementById('blockAlertHost') && document.getElementById('blockAlertHost').innerHTML) { return true; }
+    if (modalHost && modalHost.innerHTML) { closeModal(); return true; }
+    if (state.page !== 'home') { state.page = 'home'; render(); return true; }
+    return false;
+  };
+
+  // ------------------------------------------------------------------ 启动
+  view = document.getElementById('view');
+  toastHost = document.getElementById('toastHost');
+  modalHost = document.getElementById('modalHost');
+  migrateLegacyDemo();
+  (function () {
+    var t0 = new Date();
+    state.calYear = t0.getFullYear();
+    state.calMonth = t0.getMonth() + 1;
+    state.calDay = dateKey(t0);
+  })();
+  render();
+})();

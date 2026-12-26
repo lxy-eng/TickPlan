@@ -1,0 +1,7 @@
+# TickPlan运行依赖（Python 3.10+；Windows / macOS / Linux 通用）
+# Streamlit 1.65.0 是支持 Python 3.10 的最后一个版本；更高版本要求 Python 3.11+，请勿随意混用
+streamlit==1.65.0
+pandas==2.3.3
+openai==3.72.0
+python-dotenv==1.2.4
+pytest==9.2.0

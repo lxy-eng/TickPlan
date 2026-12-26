@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 编辑杂志风 · 钴蓝配色：燕麦纸画布 + 墨黑 + 钴蓝点缀 -->
+    <color name="base">#ffffff</color>
+    <color name="ink">#15171c</color>
+    <color name="primary">#15171c</color>
+    <color name="text">#15171c</color>
+    <color name="accent">#2f5bea</color>
+</resources>

@@ -1,0 +1,43 @@
+# 本地环境与密钥
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Android 构建产物与本机 SDK
+.apk-build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+*.iml
+
+# 本机数据库与上传文件
+data/app.db
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/uploads/
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Android 发布签名（含明文口令，切勿提交）
+android/keystore.properties
+android/keystore/
+*.jks
+*.keystore

@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 发布签名：读取 android/keystore.properties（自签名发布密钥，见 README「签名」一节）
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+android {
+    namespace 'com.shixi.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.shixi.app'
+        minSdk 24
+        targetSdk 35
+        versionCode 37
+        versionName '1.0.0'
+        resConfigs 'zh', 'en'
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePropsFile.exists()) {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // 正式版用项目自己的发布密钥签名（keystore.properties 缺失时退回 debug 签名）
+            signingConfig keystorePropsFile.exists() ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            // APK 内置的离线移动版资源（index.html / app.css / app.js / seed.js）
+            assets.srcDirs += ['../../mobile']
+        }
+    }
+}

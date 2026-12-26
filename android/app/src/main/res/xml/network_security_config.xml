@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 允许用户把 DeepSeek / 视觉接口配置为本地或局域网 HTTP 地址（课程演示用）；正式部署建议使用 HTTPS。 -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
