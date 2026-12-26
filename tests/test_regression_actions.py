@@ -94,3 +94,30 @@ def test_apk_assets_match_source():
             packed = z.read(asset).decode("utf-8").replace("\r\n", "\n")
             local = src.read_text(encoding="utf-8").replace("\r\n", "\n")
             assert packed == local, f"APK 内 {asset} 与源码不一致，需重新构建 APK"
+
+
+def test_bottom_nav_columns_match_tab_count():
+    """底部导航栏的栅格列数必须与实际 tab 数量一致（删页后残留 4 列会导致按钮挤在左侧）。"""
+    import re as _re
+    html = (ROOT / "mobile" / "index.html").read_text(encoding="utf-8")
+    css = (ROOT / "mobile" / "app.css").read_text(encoding="utf-8")
+    tab_count = len(_re.findall(r'class="tab"[^>]*data-page=', html))
+    assert tab_count == 3, f"预期 3 个 tab（首页 / 日历 / 课程），实际 {tab_count}"
+    cols = _re.search(r"\.tabbar\{[^}]*grid-template-columns:repeat\((\d+),1fr\)", css)
+    assert cols, "未找到 .tabbar 的栅格列定义"
+    assert int(cols.group(1)) == tab_count, (
+        f"底部导航栏列数 {cols.group(1)} 与 tab 数量 {tab_count} 不一致，会导致按钮挤在一侧"
+    )
+
+
+def test_no_removed_page_leftovers():
+    """已移除的计时器页面不应在移动端留下任何入口或样式。"""
+    html = (ROOT / "mobile" / "index.html").read_text(encoding="utf-8")
+    css = (ROOT / "mobile" / "app.css").read_text(encoding="utf-8")
+    js = (ROOT / "mobile" / "app.js").read_text(encoding="utf-8")
+    for token in ('data-page="timer"', "function renderTimer(", "function clockSvg(",
+                  "function timerPlanBlocks(", "function timerEventsFor(",
+                  ".clock-svg", ".timer-clock", ".block-alert-mask"):
+        assert token not in html, f"index.html 残留：{token}"
+        assert token not in css, f"app.css 残留：{token}"
+        assert token not in js, f"app.js 残留：{token}"
