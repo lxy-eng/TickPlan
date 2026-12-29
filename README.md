@@ -4,6 +4,13 @@
 
 <p align="center"><b>AI 学习日程规划助手（手账涂鸦风）</b><br>把要学的事，安放在合适的时间里。</p>
 
+<p align="center">
+  <a href="https://github.com/lxy-eng/TickPlan/releases"><img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-ffd93d"></a>
+  <img alt="Android 7.0+" src="https://img.shields.io/badge/Android-7.0%2B-2b8a82">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-2c2c2c"></a>
+</p>
+
 TickPlan 是一款本地优先的学习日程规划工具。主力形态为 **Android 手机 App（APK）**：离线可用、安装即用，数据保存在本机，配合可选的 OpenAI 兼容大模型接口实现一句话排任务、周期计划展开与课程表抓取。项目同时附带一个基于 Streamlit + SQLite 的桌面管理端。
 
 - **当前版本**：`v1.0`（`versionName 1.0.0`，`versionCode 37`）
@@ -153,5 +160,7 @@ python -m pytest -q
 
 - [项目说明书（详细操作手册）](项目说明书.md)
 - [技术架构与数据规则说明](docs/architecture.md)
+- [更新日志](CHANGELOG.md)
 - [品牌图标说明](brand/README.md)
 - [APK SHA256 校验值](apk/checksums.txt)
+- [MIT 许可证](LICENSE)
