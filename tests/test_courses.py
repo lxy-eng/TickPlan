@@ -676,7 +676,7 @@ def test_period_grid_scroll_keep_and_additive_course_import_sources():
     assert "period_times=timetable_periods(db.get_timetable())" in app_src
     # 课程按设置节次映射；手机课表使用当前手机时间判断已上课程
     for token in ("function gridPeriodMinutes(", "function courseGridHtml(", "periodTimes",
-                  "top:calc(var(--cg-row) * ' + first + ' + 2px);height:calc(var(--cg-row) * ' + span + ' - 4px)",
+                  "top:calc(var(--cg-row) * ' + first + ' + 5px);height:calc(var(--cg-row) * ' + span + ' - 10px)",
                   "courseGridHtml(selectedCourses, weekDays, '', now, timetablePeriods(loadTimetable()))",
                   "now = now || new Date();", "return end <= now.getHours() * 60 + now.getMinutes()"):
         assert token in js, token
