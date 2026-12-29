@@ -1181,3 +1181,15 @@ body.modal-open{overflow:hidden!important;overscroll-behavior:none!important}
 /* 日历所有日期数字统一 24px 轨道盒（今天黄圆底与其他透明盒同尺寸），下方圆环在所有格子保持同一高度 */
 .cal-day{min-width:24px;height:24px;line-height:24px;justify-content:center;border-radius:50%;box-sizing:border-box}
 .cal-cell{min-height:56px;padding:6px 0 6px}
+
+/* 日历页下方任务总览：纯文字行展示，不使用首页彩色便签条底色/边框卡片样式 */
+.task-row,.task-row:not(.is-course),.task-row.is-future,.task-row.is-doing,.task-row.is-expired,.task-row.is-done{
+  background:transparent;background-color:transparent;border:0;border-left:0;box-shadow:none;margin:0;padding:8px 0;border-radius:0
+}
+.task-row .task-row-title,.task-row.is-doing .task-row-title,.task-row.is-future .task-row-title{color:var(--ink);text-decoration:none}
+.task-row .task-row-time,.task-row.is-doing .task-row-time,.task-row.is-future .task-row-time{color:var(--ink)}
+.task-row.is-expired .task-row-title,.task-row.is-expired .task-row-time{color:#d9483b}
+.task-row.is-expired .task-row-title{text-decoration:line-through}
+.task-row.is-done .task-row-title,.task-row.is-done .task-row-time{color:var(--ink-40);text-decoration:line-through}
+.task-row.is-course .task-row-title{color:var(--ink)}
+.task-row.is-course.is-done .task-row-title,.task-row.is-course.is-done .task-row-time{color:var(--ink-40);text-decoration:line-through}

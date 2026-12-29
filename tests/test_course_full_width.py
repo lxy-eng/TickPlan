@@ -49,7 +49,7 @@ def test_task_bars_and_rows_have_guaranteed_spacing():
     assert "'top:' + pp.top + 'px;height:' + pp.h + 'px'" in JS
     assert "top:calc(var(--cg-row) * ' + first + ' + 5px);height:calc(var(--cg-row) * ' + span + ' - 10px)" in JS
     assert ".dt-block{min-height:16px;" in CSS
-    assert ".task-row,.task-row:not(.is-course){margin:5px -4px;padding:8px 8px;border-radius:5px}" in CSS
+    assert "日历页下方任务总览：纯文字行展示" in CSS and "background-color:transparent" in CSS
 
 
 def test_task_bar_base_state_colors_defined():
