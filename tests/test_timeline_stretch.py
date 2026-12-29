@@ -48,7 +48,7 @@ const crowd = T.timelineLayout([
   { b: { start: '10:24', end: '10:34' } },
   { b: { start: '14:00', end: '15:00' } }
 ]);
-assert(crowd.yAt(612) - crowd.yAt(600) >= 39.99 && crowd.yAt(624) - crowd.yAt(612) >= 39.99, '相邻开始时刻间距 >=40px');
+assert(crowd.yAt(612) - crowd.yAt(600) >= 35.99 && crowd.yAt(624) - crowd.yAt(612) >= 35.99, '相邻开始时刻间距 >=36px（28条高+8间隔）');
 assert(crowd.totalH < 500, '局部拉长后整轴仍紧凑（小于 500px），实际 ' + crowd.totalH);
 const y12a = crowd.yAt(12 * 60), y13a = crowd.yAt(13 * 60);
 assert(Math.abs(y13a - y12a - 20) < 0.1, '12 点空白小时段间隔保持 20px');
@@ -143,7 +143,7 @@ def test_mounting_dot_at_bar_center_equals_start_time():
     css = (ROOT / "mobile" / "app.css").read_text(encoding="utf-8")
     js = (ROOT / "mobile" / "app.js").read_text(encoding="utf-8")
     assert ".dt-block::before" in css and "top:50%" in css
-    assert "TIMELINE_BAR_H_PX = 32" in js and "TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8" in js
+    assert "TIMELINE_BAR_H_PX = 28" in js and "TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8" in js
     assert "var topVal = center - BAR_H / 2" in js and "center = prevCenter === -Infinity ? cIdeal : Math.max(cIdeal, prevCenter + BAR_H + GAP_PX)" in js
 
 
@@ -151,7 +151,7 @@ def test_mounting_dot_at_bar_center_equals_start_time():
     css = (ROOT / "mobile" / "app.css").read_text(encoding="utf-8")
     js = (ROOT / "mobile" / "app.js").read_text(encoding="utf-8")
     assert ".dt-block::before" in css and "top:50%" in css
-    assert "TIMELINE_BAR_H_PX = 32" in js and "TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8" in js
+    assert "TIMELINE_BAR_H_PX = 28" in js and "TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8" in js
     assert "var topVal = center - BAR_H / 2" in js and "center = prevCenter === -Infinity ? cIdeal : Math.max(cIdeal, prevCenter + BAR_H + GAP_PX)" in js
 
 

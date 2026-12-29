@@ -1177,3 +1177,7 @@ body.modal-open{overflow:hidden!important;overscroll-behavior:none!important}
 .dt-hour{position:relative}
 .dt-hour span{position:absolute;right:8px;top:0;transform:translateY(-50%);line-height:1}
 .dt-hour.dt-hour-end{height:0!important}
+
+/* 日历所有日期数字统一 24px 轨道盒（今天黄圆底与其他透明盒同尺寸），下方圆环在所有格子保持同一高度 */
+.cal-day{min-width:24px;height:24px;line-height:24px;justify-content:center;border-radius:50%;box-sizing:border-box}
+.cal-cell{min-height:56px;padding:6px 0 6px}

@@ -3294,7 +3294,7 @@
   }
 
   // 分段自适应时间轴：空白小时固定紧凑高度（20px），只有任务需要更高显示空间的小时段才拉长该段
-  var TIMELINE_EMPTY_HOUR_PX = 20, TIMELINE_BAR_H_PX = 32, TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8;
+  var TIMELINE_EMPTY_HOUR_PX = 20, TIMELINE_BAR_H_PX = 28, TIMELINE_MIN_START_GAP_PX = TIMELINE_BAR_H_PX + 8;
   // 断点分段映射：断点 = 所有小时刻度 + 每个任务开始时刻；只在相邻开始时刻间距不足 40px 的区间补足像素，空档不拉长
   function timelineLayout(placements) {
     var tickSet = {}, knotSet = {};
@@ -3341,10 +3341,13 @@
         mapper0 = makeMapper(); // 每次约束前刷新映射，保证用到最新高度
         var gapNow = mapper0.yAt(sB) - mapper0.yAt(sA);
         if (gapNow < TIMELINE_MIN_START_GAP_PX - 0.01) {
-          var deficit = TIMELINE_MIN_START_GAP_PX - gapNow, ids = [];
-          for (var si = 0; si < segStarts.length; si++) if (segStarts[si] >= sA - 1e-6 && segEnds[si] <= sB + 1e-6) ids.push(si);
-          if (ids.length) {
-            for (var ii = 0; ii < ids.length; ii++) segH[ids[ii]] += deficit / ids.length;
+          var deficit = TIMELINE_MIN_START_GAP_PX - gapNow, ids = [], wSum = 0;
+          for (var si = 0; si < segStarts.length; si++) {
+            if (segStarts[si] >= sA - 1e-6 && segEnds[si] <= sB + 1e-6) { ids.push(si); wSum += (segEnds[si] - segStarts[si]); }
+          }
+          if (ids.length && wSum > 0) {
+            // 按各小段分钟跨度等比分配差额，避免局部小段鼓包
+            for (var ii = 0; ii < ids.length; ii++) segH[ids[ii]] += deficit * (segEnds[ids[ii]] - segStarts[ids[ii]]) / wSum;
             changed = true;
           }
         }
