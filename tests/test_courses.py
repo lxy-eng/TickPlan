@@ -413,7 +413,7 @@ def test_semester_management_is_overlay_not_new_page():
     root = Path(__file__).resolve().parent.parent
     js = (root / "mobile" / "app.js").read_text(encoding="utf-8")
     idx = (root / "mobile" / "index.html").read_text(encoding="utf-8")
-    for token in ("function openSemesterModal(", 'data-action="settings-semester"', 'data-action="course-settings"', "function courseTone(", "return h % 12",
+    for token in ("function openSemesterModal(", 'function renderCourseSettingsModal(', 'data-action="course-settings"', "function courseTone(", "return h % 12",
                   "function courseIsPast(", "is-past", "is-today", "cg-today-tag",
                   'id="semester-switch-form"', 'id="semester-new-form"', 'id="semester-edit-form"', "openModal(html)"):
         assert token in js, token
@@ -423,8 +423,8 @@ def test_semester_management_is_overlay_not_new_page():
     # 学期管理入口收进「设置」按钮的浮层，课程页本身不再铺表单
     assert "course-settings" in render_src and "semester-switch-form" not in render_src and "<form" not in render_src
     assert "课程总览" not in render_src
-    assert 'id="course-week-select"' in render_src
-    assert idx.count('class="tab"') == 3 and 'data-page="semesters"' not in idx and 'data-page="timer"' not in idx
+    assert 'course-top-bar' in render_src and 'data-action="course-settings"' in render_src and 'course-menu-btn' in render_src
+    assert idx.count('class="tab"') == 4 and 'data-page="semesters"' not in idx and 'data-page="timer"' not in idx
 
 
 def test_login_page_detected_and_pasted_html_parsed(monkeypatch):
@@ -584,7 +584,7 @@ def test_timetable_settings_ui_sources():
     css = (root / "mobile" / "app.css").read_text(encoding="utf-8")
     for token in ("shixi_timetable_v1", "function defaultTimetable(", "function timetableGenerate(", "function normalizeTimetable(",
                   "function validateTimetable(", "function resizeTimetableSection(", "function timetablePeriods(", "function renderTimetableSettings(",
-                  'data-action="settings-timetable"', 'data-action="course-settings"', 'data-action="tt-count-inc"', 'data-action="tt-count-dec"', 'data-action="timetable-regenerate"',
+                  'function timetableBodyHtml(', 'data-action="course-settings"', 'data-action="tt-count-inc"', 'data-action="tt-count-dec"', 'data-action="timetable-regenerate"',
                   'data-action="timetable-save"', 'data-tt-period="1"', "function taskStudyTarget(", "function periodStudyCapacity(",
                   "function coursePrompt(", "parseCourseList(payload, periodTimes)", "ruleParseCourses(src, periodTimes)"):
         assert token in js, token
@@ -659,12 +659,9 @@ def test_week_switching_and_seven_day_layout_ui_sources():
         assert ".cg-period-time" in css and ".cg-slot" in css
         assert "background:rgba(47,91,234,.10)" not in css
     for token in ("function weekDaysFor(", "function remapCoursesToTimetable(", "remapCoursesToTimetable(beforeCourses",
-                  "course-week-select", "course-week-prev", "course-week-next", "course-week-today", "weekDaysFor(sem.startDate, selectedWeek)",
-                  "data-action=\"course-week-select\""):
-        if token == "data-action=\"course-week-select\"":
-            continue
+                  "course-week-num", "course-week-prev", "course-week-next", "course-week-today", "weekDaysFor(sem.startDate, selectedWeek)"):
         assert token in js, token
-    for token in ('id="course-week-select"', "course-week-prev", "course-week-next", "course-week-today", ".course-weekbar", ".course-week-select", ".course-weekmeta"):
+    for token in ("course-week-num", "course-week-prev", "course-week-next", "course-week-today", "cg-wk-arrow", "course-menu-btn"):
         assert token in js or token in mobile_css, token
 
 
@@ -795,7 +792,7 @@ def test_course_aware_scheduling_ui_sources():
     for token in ("function semesterWeekNo(", "function courseBusyByDate(", "function subtractBusyIntervals(", "function busyForDate(",
                   "taskStudyTarget(t, maxBlock, breakMin, busyForDate(busyMap, dl, courses, semesterStart))",
                   "courses: busyList", "parsePlanPayload(payload, active, slots, now, horizonDays, rhythm.study, rhythm.rest, busyMap)",
-                  "aiPlanSchedule(loadTasks(), loadSlots(), now, state.horizon, prefs.study, prefs.rest, semesterCourses(semPlan.id), semPlan.startDate)",
+                  "function openAxisModal(",
                   "function courseBusyByDate("):
         assert token in js, token
 
@@ -906,11 +903,11 @@ def test_course_occurrences_and_course_sync_home_calendar_plan_views(monkeypatch
     root = Path(__file__).resolve().parent.parent
     js = (root / "mobile" / "app.js").read_text(encoding="utf-8")
     for token in ("function courseSubject(", "function courseStateKey(", "function loadCourseStates(", "function saveCourseState(",
-                  "function courseOccurrencesByDate(", "courseOccurrencesByDate(semesterCourses(sem.id), sem.startDate, todayDate, todayDate)",
-                  "courseOccurrencesByDate(semesterCourses(semCal.id), semCal.startDate, calFirst, calLast)",
+                  "function courseOccurrencesByDate(", "function courseOccBySemesterDate(", "function semesterContextForDate(",
+                  "courseOccBySemesterDate(todayDate, todayDate)", "courseOccBySemesterDate(calFirst, calLast)",
                   "var allTasks = tasks.concat(courseItems)", "monthTaskListHtml(allTasks, y, m, now)",
                   "task-row-course", "cal-ring-course", "function planBlocksHtml(blocks, courseOcc)",
-                  "dayTimelineHtml(day, merged)", "function planCourseMap(", "planBlocksHtml(plan.blocks.concat(restBlocksFor(plan.blocks, prefs.rest)), planCourseMap(plan))",
+                  "dayTimelineHtml(day, merged)", "function planCourseMap(",
                   "Object.keys(courseOcc).forEach(function (k) { if (courseOcc[k] && courseOcc[k].length) keyMap[k] = 1; })",
                   "changePriority(id, isCourse)", "data-course=\"1\"",
                   "dt-course-mark", "subj-", "function dayFillPct(minutes)", "cal-ring",

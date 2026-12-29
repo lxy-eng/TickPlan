@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#fffef5">
 <meta name="color-scheme" content="light">
 <meta name="description" content="TickPlan：AI 学习日程助手（Android 移动版）">
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20192%20192'%3E%3Crect%20width='192'%20height='192'%20fill='%232f5bea'/%3E%3Crect%20x='28'%20y='42'%20width='136'%20height='124'%20fill='%23f5f1e8'/%3E%3Cpath%20d='M136%20166%20164%20138v28z'%20fill='%23d9cfbc'/%3E%3Crect%20x='28'%20y='42'%20width='136'%20height='38'%20fill='%23e9a23b'/%3E%3Crect%20x='56'%20y='26'%20width='13'%20height='32'%20fill='%2315171c'/%3E%3Crect%20x='123'%20y='26'%20width='13'%20height='32'%20fill='%2315171c'/%3E%3Cpath%20d='M54%20117%2085%20146%20139%2090'%20fill='none'%20stroke='%232f5bea'%20stroke-width='20'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20192%20192%22%20fill%3D%22none%22%3E%3Crect%20x%3D%2230%22%20y%3D%2236%22%20width%3D%22132%22%20height%3D%22124%22%20rx%3D%2214%22%20fill%3D%22%23fffef5%22%20stroke%3D%22%232c2c2c%22%20stroke-width%3D%229%22%2F%3E%3Crect%20x%3D%2262%22%20y%3D%2220%22%20width%3D%2268%22%20height%3D%2224%22%20rx%3D%224%22%20fill%3D%22%23ffd93d%22%20transform%3D%22rotate%28-4%2096%2032%29%22%2F%3E%3Cpath%20d%3D%22M48%2074%20H144%22%20stroke%3D%22%23ffd93d%22%20stroke-width%3D%2211%22%20stroke-linecap%3D%22round%22%2F%3E%3Cpath%20d%3D%22M90%20112%20L110%20132%20L148%2092%22%20fill%3D%22none%22%20stroke%3D%22%232b8a82%22%20stroke-width%3D%2214%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E">
 <title>TickPlan · AI 学习日程助手</title>
 <link rel="stylesheet" href="app.css">
 </head>
@@ -15,14 +15,13 @@
   <header class="app-header">
     <button class="brand" type="button" data-action="nav-home" aria-label="回到首页">
       <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 192 192">
-          <rect width="192" height="192" fill="#2f5bea"></rect>
-          <rect x="28" y="42" width="136" height="124" fill="#f5f1e8"></rect>
-          <path d="M136 166 164 138v28z" fill="#d9cfbc"></path>
-          <rect x="28" y="42" width="136" height="38" fill="#e9a23b"></rect>
-          <rect x="56" y="26" width="13" height="32" fill="#15171c"></rect>
-          <rect x="123" y="26" width="13" height="32" fill="#15171c"></rect>
-          <path d="M54 117 85 146 139 90" fill="none" stroke="#2f5bea" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"></path>
+        <svg viewBox="0 0 192 192" fill="none">
+          <rect x="30" y="36" width="132" height="124" rx="14" fill="#fffef5" stroke="#2c2c2c" stroke-width="8" stroke-dasharray="14 9" stroke-linecap="round"></rect>
+          <rect x="62" y="20" width="68" height="24" rx="4" fill="#ffd93d" opacity="0.88" transform="rotate(-4 96 32)"></rect>
+          <path d="M48 74 H144" stroke="#ffd93d" stroke-width="10" stroke-linecap="round"></path>
+          <path d="M48 104 H86" stroke="#2c2c2c" stroke-width="7" stroke-linecap="round" opacity="0.35"></path>
+          <path d="M48 128 H78" stroke="#2c2c2c" stroke-width="7" stroke-linecap="round" opacity="0.25"></path>
+          <path d="M90 112 L110 132 L148 92" fill="none" stroke="#2b8a82" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"></path>
         </svg>
       </span>
       <span class="brand-text">
@@ -30,40 +29,34 @@
         <small>学习日程</small>
       </span>
     </button>
-    <div class="header-right">
-      <span class="ai-pill" id="aiPill" title="AI 状态"><i></i><span id="aiPillText">AI</span></span>
-      <button class="icon-btn" type="button" data-action="nav" data-page="settings" aria-label="AI 与数据设置">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="3.2"></circle>
-          <path d="M12 3.4v2.2M12 18.4v2.2M20.6 12h-2.2M5.6 12H3.4M18.1 5.9l-1.6 1.6M7.5 16.5l-1.6 1.6M18.1 18.1l-1.6-1.6M7.5 7.5 5.9 5.9"></path>
-        </svg>
-        <span class="status-dot" id="headerAiDot" aria-hidden="true"></span>
-      </button>
-    </div>
   </header>
 
   <main class="app-main" id="view" tabindex="-1"></main>
 
   <nav class="tabbar" aria-label="主导航">
     <button class="tab" type="button" data-action="nav" data-page="home">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M4 10.6 12 4l8 6.6"></path><path d="M6.2 10.4V19h11.6v-8.6"></path>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3.8 11.2 12 4.6l8.2 6.6"></path><path d="M6.3 9.7v8.8c0 .3.2.5.5.5h10.4c.3 0 .5-.2.5-.5V9.7"></path><path d="M10 19v-4.2h4V19"></path>
       </svg>
       <span>首页</span>
     </button>
     <button class="tab" type="button" data-action="nav" data-page="tasks">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="4" y="5.5" width="16" height="14.5"></rect><path d="M4 10h16M8 3.2v4.2M16 3.2v4.2"></path>
-        <path d="M8 13.5h3M8 16.5h5"></path>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="5.2" width="16" height="14.6" rx="2"></rect><path d="M4 10h16M8.2 3.5v3.4M15.8 3.5v3.4"></path><path d="m8.6 14.5 2.1 2 4.5-3.6"></path>
       </svg>
       <span>日历</span>
     </button>
     <button class="tab" type="button" data-action="nav" data-page="courses">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="4" y="4.5" width="16" height="15.5"></rect><path d="M4 9.5h16M9.3 4.5v15.5M14.7 4.5v15.5"></path>
-        <path d="M6 12h1.6M11 12h1.6M16 12h1.6M6 15.2h1.6M11 15.2h1.6"></path>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 6.6C10.2 5.1 6.8 5 4.5 5.8v12.4c2.3-.8 5.7-.7 7.5.8 1.8-1.5 5.2-1.6 7.5-.8V5.8C17.2 5 13.8 5.1 12 6.6Z"></path><path d="M12 6.6V19"></path>
       </svg>
       <span>课程</span>
+    </button>
+    <button class="tab" type="button" data-action="nav" data-page="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4.5 7h15M4.5 12h15M4.5 17h15"></path>
+      </svg>
+      <span>设置</span>
     </button>
   </nav>
 </div>

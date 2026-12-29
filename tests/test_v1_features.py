@@ -88,7 +88,7 @@ def test_task_cannot_conflict_with_course():
     root = __import__("pathlib").Path(__file__).resolve().parent.parent
     js = (root / "mobile" / "app.js").read_text(encoding="utf-8")
     assert "function taskCourseConflict(" in js
-    assert js.count("taskCourseConflict(") >= 4   # 新建任务 / 一句话解析 / 重排时间
+    assert "function findTaskConflicts(" in js and js.count("findTaskConflicts(") >= 3   # 新建任务 / 一句话解析 / 重排时间统一走冲突流程
 
 
 def test_calendar_ring_single_arc_segments():

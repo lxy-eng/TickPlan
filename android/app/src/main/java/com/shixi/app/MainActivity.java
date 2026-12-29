@@ -75,8 +75,8 @@ public class MainActivity extends Activity {
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
-        getWindow().setStatusBarColor(Color.parseColor("#ffffff"));
-        getWindow().setNavigationBarColor(Color.parseColor("#ffffff"));
+        getWindow().setStatusBarColor(Color.parseColor("#fffef5"));
+        getWindow().setNavigationBarColor(Color.parseColor("#fffef5"));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             View decor = getWindow().getDecorView();
             decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
@@ -92,14 +92,14 @@ public class MainActivity extends Activity {
             getWindow().setAttributes(params);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            getWindow().setNavigationBarDividerColor(Color.parseColor("#ffffff"));
+            getWindow().setNavigationBarDividerColor(Color.parseColor("#fffef5"));
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             getWindow().setDecorFitsSystemWindows(false);
         }
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#ffffff"));
+        webView.setBackgroundColor(Color.parseColor("#fffef5"));
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);

@@ -47,8 +47,8 @@ def test_core_navigation_actions_exist():
     impl = _collect_impl()
     for action in (
         "nav", "nav-home", "toggle-add", "cal-prev", "cal-next", "cal-today", "cal-select",
-        "nl-parse", "plan-generate", "ai-test", "export-csv", "task-status", "task-delete",
-        "task-priority", "set-priority", "course-fetch", "course-import", "slot-delete",
+        "nl-parse", "ai-test", "export-csv", "task-status", "task-delete",
+        "task-priority", "set-priority", "course-fetch", "course-import",
     ):
         assert action in impl, f"缺少关键分支：{action}"
 
@@ -102,7 +102,7 @@ def test_bottom_nav_columns_match_tab_count():
     html = (ROOT / "mobile" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "mobile" / "app.css").read_text(encoding="utf-8")
     tab_count = len(_re.findall(r'class="tab"[^>]*data-page=', html))
-    assert tab_count == 3, f"预期 3 个 tab（首页 / 日历 / 课程），实际 {tab_count}"
+    assert tab_count == 4, f"预期 4 个 tab（首页 / 日历 / 课程 / 设置），实际 {tab_count}"
     cols = _re.search(r"\.tabbar\{[^}]*grid-template-columns:repeat\((\d+),1fr\)", css)
     assert cols, "未找到 .tabbar 的栅格列定义"
     assert int(cols.group(1)) == tab_count, (

@@ -82,7 +82,7 @@ strong{font-weight:600}
 .app-main:focus{outline:none}
 
 /* ── 底部导航：纸底 + 顶部 1px 线，选中态用陈玫标线 ───────── */
-.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:20;display:grid;grid-template-columns:repeat(3,1fr);background:var(--paper);border-top:1px solid var(--rule);padding:10px 2px calc(10px + var(--safe-b))}
+.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:20;display:grid;grid-template-columns:repeat(4,1fr);background:var(--paper);border-top:1px solid var(--rule);padding:10px 2px calc(10px + var(--safe-b))}
 .tab{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-height:50px;color:var(--graphite);font-size:var(--text-label);font-weight:500;letter-spacing:var(--tracking-label);transition:color .3s ease}
 .tab svg{width:20px;height:20px}
 .tab::before{content:"";position:absolute;top:-10px;left:50%;transform:translateX(-50%);width:22px;height:2px;background:transparent;transition:background-color .3s ease}
@@ -255,6 +255,8 @@ option{background:var(--paper);color:var(--ink)}
 .plan-meta{margin-top:4px;font-size:var(--text-label);font-weight:500;letter-spacing:.1em;color:var(--graphite);line-height:var(--leading-label)}
 .plan-reason{margin:6px 0 0;font-size:var(--text-body);color:var(--graphite);line-height:var(--leading-body)}
 /* 日时间轴：固定显示 06:00–23:00（17 × 每小时高度），一条贯穿 06:00–23:00 的竖线，块按起止分钟定位 */
+/* 时间轴内禁止长按选中文字 / 弹出复制菜单，确保长按手势只触发更改计划或更换重要程度 */
+.dt,.dt *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .dt{display:flex;--dt-hour:26px;--dt-span:17}
 .dt-hours{flex:none;width:42px}
 .dt-hour{height:var(--dt-hour);padding-right:8px;text-align:right;font-size:10px;letter-spacing:.02em;line-height:1;color:var(--graphite)}
@@ -544,7 +546,6 @@ details:not([open]) > :not(summary){display:none!important}
 @keyframes tp-spin{to{transform:rotate(360deg)}}
 .dt-block.is-rest{border-left-color:var(--ink-25);background:#f6f6f4;color:var(--graphite);font-style:italic}
 .conflict-list{margin:10px 0;padding-left:18px;font-size:var(--text-label)}
-.conflict-text{width:100%;margin:8px 0;padding:10px;border:1px solid var(--rule);border-radius:10px;font-size:var(--text-label);resize:vertical}
 .plan-fold{margin-top:14px;border-top:1px solid var(--rule);padding-top:10px}
 .plan-fold>summary{font-size:var(--text-label);color:var(--graphite);cursor:pointer}
 .home-rhythm{flex:none;color:var(--graphite);font-size:var(--text-label)}
@@ -553,6 +554,17 @@ details:not([open]) > :not(summary){display:none!important}
 .dt-block.is-expired{border-left-color:#d9483b;background:#fdeeec}
 .dt-block.is-expired .dt-block-title{color:#d9483b;font-weight:600}
 .dt-block.is-expired .dt-block-time{color:#d9483b}
+/* 重要程度选择弹窗：有色圆点 + 文字（高=红 / 中=黄 / 低=绿，与首页状态圆圈同色） */
+.prio-picker{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}
+.prio-option{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:16px 8px;border:1.6px solid rgba(21,23,28,.16);border-radius:14px;background:#fff;cursor:pointer;font-family:inherit;-webkit-tap-highlight-color:transparent}
+.prio-option .prio-dot{width:38px;height:38px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:18px;font-weight:700;line-height:1;box-shadow:0 2px 6px rgba(0,0,0,.12)}
+.prio-option .prio-name{font-size:14px;color:var(--ink);font-weight:600}
+.prio-option.p-high .prio-dot{background:#d9483b}
+.prio-option.p-medium .prio-dot{background:#e0a020}
+.prio-option.p-low .prio-dot{background:#22a35a}
+.prio-option.p-high.is-active{border-color:#d9483b;background:#fdeeec}
+.prio-option.p-medium.is-active{border-color:#e0a020;background:#fff6e3}
+.prio-option.p-low.is-active{border-color:#22a35a;background:#eaf7f0}
 .task-card.is-expired{border-color:#d9483b;background:#fdeeec}
 .task-card.is-expired .task-title{color:#d9483b}
 .task-row.is-expired .task-row-title{color:#d9483b;text-decoration:none;font-weight:600}
@@ -577,3 +589,449 @@ details:not([open]) > :not(summary){display:none!important}
 .cal-ring-course{stroke:#2f5bea;fill:none;stroke-linecap:butt;stroke-width:3}
 
 /* ---- 1.0：阻塞式提醒弹窗（必须点「知道了」） ---- */
+
+/* ==========================================================================
+ * 手账涂鸦风（收敛版 / Calm Notebook Doodle）
+ * 取自手绘涂鸦参考：奶白纸 #fffef5、墨黑 #2c2c2c、虚线描边、马克笔黄/青/红硬阴影。
+ * 收敛处理：不旋转标题与卡片、不做大幅 hover 位移；彩色硬阴影只用 2–3px 浅色偏移，
+ * 时间轴与课程网格保持干净可读；字体统一走圆润无衬线（含中文系统无衬线回退）。
+ * ========================================================================== */
+:root{
+  --ink:#2c2c2c;
+  --paper:#fffef5;
+  --graphite:#6b665c;
+  --accent:#2b8a82;
+  --accent-deep:#2b8a82;
+  --sun:#ffd93d;
+  --sun-deep:#8a7008;
+  --marker-red:#ff6b6b;
+  --marker-teal:#4ecdc4;
+  --marker-yellow:#ffd93d;
+  --olive:#a98d16;
+  --rule:rgba(44,44,44,.16);
+  --rule-40:rgba(44,44,44,.38);
+  --ink-70:rgba(44,44,44,.7);
+  --ink-60:rgba(44,44,44,.6);
+  --ink-40:rgba(44,44,44,.4);
+  --ink-25:rgba(44,44,44,.25);
+  --font-sans:"Nunito","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+  --font-serif:"Baloo 2","Trebuchet MS","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --tracking-label:.06em;
+  --tracking-heading:0;
+  --tracking-heading-lg:0;
+  --tracking-display:0;
+  --text-heading:20px; --text-heading-lg:24px; --text-subheading:17px;
+  --gutter:18px;
+  --section-gap:28px;
+  --card-padding:16px;
+}
+::selection{background:rgba(255,217,61,.55);color:var(--ink)}
+strong,.brand-text strong,.section h2,.page-title h1,.page-title h2,.mini-title,.hero h1,.task-title,.cal-title,.cal-day-head h3,.month-day-head h3,.sheet h3,.sem-block h4,.home-top h1,.sec-head h2,.empty h3{font-weight:700;letter-spacing:0}
+body{background:#fffef5;color:var(--ink);font-family:var(--font-sans)}
+
+/* 顶栏与品牌 */
+.app-header{background:#fffef5;border-bottom:1.5px dashed rgba(44,44,44,.28);padding:calc(22px + var(--safe-t)) var(--gutter) 14px}
+.brand-mark{border-radius:5px;box-shadow:2px 2px 0 rgba(78,205,196,.55)}
+.brand-mark svg{border-radius:5px}
+.brand-text small{color:var(--graphite);letter-spacing:.08em}
+.ai-pill{background:rgba(78,205,196,.14);border:1.5px dashed rgba(44,44,44,.35);border-radius:4px;padding:3px 8px;letter-spacing:.04em}
+.ai-pill i{border-radius:50%}
+.icon-btn{border:1.5px dashed rgba(44,44,44,.5);border-radius:4px;background:#fffef5}
+.icon-btn:active{background:rgba(255,217,61,.35)}
+.app-main{padding-top:24px;gap:20px}
+
+/* 底部导航：奶白纸 + 马克笔黄选中短线 */
+.tabbar{background:#fffef5;border-top:1.5px dashed rgba(44,44,44,.3);padding-top:8px}
+.tab{color:var(--graphite);letter-spacing:.04em;font-weight:600;transition:color 150ms linear}
+.tab::before{top:-8px;width:26px;height:4px;border-radius:0 0 3px 3px;background:transparent;transition:background-color 150ms linear}
+.tab.active{color:var(--ink)}
+.tab.active::before{background:var(--marker-yellow)}
+
+/* 标题手绘波浪线（只给首页日期标题一点强调，不滥用） */
+.home-top h1{background-image:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 8' preserveAspectRatio='none'%3E%3Cpath d='M0 5 Q15 1 30 5 T60 5 T90 5 T120 5' fill='none' stroke='%23ffd93d' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:0 100%;background-size:100% 6px;padding-bottom:5px}
+.sec-head{border-bottom:1.5px dashed rgba(44,44,44,.35)}
+.course-head{border-bottom:1.5px dashed rgba(44,44,44,.35)}
+
+/* 按钮：2px 虚线墨边 + 小半径 + 轻彩影（按下回弹，不旋转） */
+.btn{min-height:40px;padding:10px 16px;border:1.8px dashed var(--ink);border-radius:4px;background:#fffef5;color:var(--ink);font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:none;box-shadow:2px 2px 0 rgba(255,217,61,.65);transition:transform 150ms linear,box-shadow 150ms linear,background-color 150ms linear}
+.btn:hover{background:#fffef5;color:var(--ink)}
+.btn:active{transform:translate(2px,2px);box-shadow:none;background:rgba(255,217,61,.2)}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:#fffef5;box-shadow:2px 2px 0 var(--marker-teal)}
+.btn.primary:hover{background:#3a3a3a;color:#fffef5}
+.btn.primary:active{transform:translate(2px,2px);box-shadow:none}
+.btn.small{min-height:34px;padding:7px 11px;box-shadow:none}
+.btn.small:active{transform:translate(1px,1px)}
+.btn.danger{border-style:dashed;color:#c84343;border-color:#c84343}
+.btn:focus-visible,.icon-btn:focus-visible,.tab:focus-visible,.link:focus-visible{outline:2px solid var(--marker-teal);outline-offset:2px}
+
+/* 卡片：奶白便签 + 虚线框 + 浅黄硬偏移（半透明，避免满屏亮黄） */
+.card{background:#fffef5;border:1.8px dashed rgba(44,44,44,.55);border-radius:4px;box-shadow:3px 3px 0 rgba(255,217,61,.5)}
+.tt-card,.course-preview{background:#fffef5;border:1.5px dashed rgba(44,44,44,.45);border-radius:4px}
+.form-error{border:1.5px dashed #d9483b;background:#fff3f0;border-radius:4px}
+
+/* 涂鸦输入框：虚线墨边，聚焦换淡红边 + 浅黄小硬影（不撑大盒子） */
+input[type="text"],input[type="password"],input[type="number"],input[type="search"],input[type="date"],input[type="time"],textarea,select{
+  border:1.5px dashed rgba(44,44,44,.5);border-radius:4px;background-color:#fffef5;color:var(--ink);transition:border-color 150ms linear,box-shadow 150ms linear
+}
+input:focus,textarea:focus,select:focus{border-color:#e05858;border-style:solid;box-shadow:2px 2px 0 rgba(255,217,61,.7)}
+input:focus-visible,textarea:focus-visible,select:focus-visible{outline:none}
+input::placeholder,textarea::placeholder{color:rgba(44,44,44,.35)}
+select{background-image:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232c2c2c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:calc(100% - 12px) center;background-size:16px 16px;background-color:#fffef5;padding-right:36px}
+
+/* 链接：马克笔黄底纹下划线（不做全宽黑块 hover） */
+.link{color:var(--ink);letter-spacing:.04em;font-weight:700}
+.link::before{background:rgba(255,217,61,.65);height:4px}
+.link::after{background:var(--marker-teal);height:4px;transition:transform 150ms linear}
+.link:hover{color:var(--ink)}
+
+/* 月历卡片：一张贴了胶带的便签纸（唯一一处胶带装饰，斜 -3° 固定不动） */
+#task-view .cal{position:relative;background:#fffef5;border:2px dashed rgba(44,44,44,.6);border-radius:4px;box-shadow:3px 3px 0 rgba(255,217,61,.55);margin-top:8px;padding-top:18px}
+#task-view .cal::before{
+  content:"";position:absolute;top:-9px;left:50%;width:76px;height:18px;
+  transform:translateX(-50%) rotate(-3deg);background:rgba(255,217,61,.72);pointer-events:none;
+  clip-path:polygon(5px 0,calc(100% - 5px) 0,100% 4px,100% calc(100% - 4px),calc(100% - 5px) 100%,5px 100%,0 calc(100% - 4px),0 4px)
+}
+.cal-nav,.cal-today{letter-spacing:.04em;font-weight:600}
+.cal-nav::after,.cal-today::after{border-bottom:1.5px dashed rgba(44,44,44,.3);background:none;height:0}
+.cal-cell{border-bottom:1px dashed rgba(44,44,44,.12);background:transparent}
+.cal-head span{border-bottom:1.5px dashed rgba(44,44,44,.3)}
+.cal-cell.is-today .cal-day{color:var(--ink);font-weight:800;background:rgba(255,217,61,.65);border-radius:50%;min-width:24px;height:24px;justify-content:center}
+.cal-cell.is-selected{background:rgba(78,205,196,.14);outline:1.5px dashed #2b8a82;outline-offset:-1.5px}
+.cal-foot{border-top:1.5px dashed rgba(44,44,44,.22)}
+
+/* 任务与列表分隔线改成浅虚线，统一笔记纸面语气 */
+.task-card,.home-block,.bd-pick,.plan-block,.sem-block,.more-opts,.draft-sep{border-color:rgba(44,44,44,.16)}
+details.task-form-wrap{border-top:1.5px dashed rgba(44,44,44,.3);border-bottom:1.5px dashed rgba(44,44,44,.3)}
+details.task-form-wrap>.card{box-shadow:none;border:0;background:transparent}
+.task-row-course,.dt-course-mark{background:#2b8a82}
+.note{border-left:3px dashed rgba(44,44,44,.4);background:rgba(255,217,61,.12);padding:8px 10px 8px 12px;border-radius:0 4px 4px 0}
+.note.warning{border-left-color:#d98a2b;background:rgba(255,217,61,.2)}
+
+/* 时间轴：铅笔虚线轴 + 圆角便签条，保持块位置与科目色完全不变 */
+.dt-track{border-left:1.5px dashed rgba(44,44,44,.32)}
+.dt-hour span{font-weight:600}
+.dt-block{border-radius:3px}
+.dt-empty{background:rgba(255,254,245,.92);border:1.5px dashed rgba(44,44,44,.3);border-radius:4px;padding:8px 12px;color:var(--graphite)}
+.dt-empty .link{font-size:12px}
+.plan-fold{border-top:1.5px dashed rgba(44,44,44,.28);padding-top:12px}
+.plan-fold>summary{font-weight:700;color:var(--ink);letter-spacing:.04em;cursor:pointer}
+
+/* 课程页周选择器 */
+.course-week-select{border:1.5px dashed rgba(44,44,44,.6);border-radius:4px;background:#fffef5;font-weight:700;height:38px}
+.course-weekbar .wk-step{border:1.5px dashed var(--ink);border-radius:4px;background:#fffef5;box-shadow:none}
+.course-weekbar .wk-step:active{background:rgba(255,217,61,.4)}
+.course-now-tag{border:1.5px dashed var(--accent);border-radius:3px;color:var(--accent);background:rgba(78,205,196,.12)}
+
+/* 底部弹层：奶白纸 + 虚线顶边 */
+.sheet{background:#fffef5;border-top:2px dashed var(--ink);border-radius:8px 8px 0 0}
+.sheet-close{border-bottom:1.5px dashed rgba(44,44,44,.4);color:var(--ink)}
+
+/* Toast 与 AI 遮罩卡片 */
+.toast{background:#2c2c2c;color:#fffef5;border:1.5px dashed rgba(255,254,245,.6);box-shadow:3px 3px 0 rgba(255,217,61,.7);border-radius:4px}
+.toast.warning{background:#8a5a00}
+.ai-mask{background:rgba(255,254,245,.84)}
+.ai-mask-card{background:#fffef5;border:2px dashed var(--ink);border-radius:6px;box-shadow:4px 4px 0 rgba(255,217,61,.6)}
+
+/* 重要程度圆点选项：换成便签式虚线卡框（圆点本身的红黄绿保持不变） */
+.prio-option{border:1.8px dashed rgba(44,44,44,.4);border-radius:6px;background:#fffef5;transition:transform 150ms linear,box-shadow 150ms linear}
+.prio-option:active{transform:translate(1px,1px)}
+.prio-option.p-high.is-active{border-color:#d9483b;border-style:solid;background:#fff2f0;box-shadow:2px 2px 0 rgba(255,107,107,.4)}
+.prio-option.p-medium.is-active{border-color:#c98c12;border-style:solid;background:#fff8e1;box-shadow:2px 2px 0 rgba(255,217,61,.65)}
+.prio-option.p-low.is-active{border-color:#22a35a;border-style:solid;background:#eef9f2;box-shadow:2px 2px 0 rgba(78,205,196,.4)}
+
+@media (min-width:768px){
+  .tabbar{border-left:1.5px dashed rgba(44,44,44,.3);border-right:1.5px dashed rgba(44,44,44,.3)}
+}
+
+/* 课程页「今天」标记收敛：去掉两侧硬竖线与表头下划线框，改用荧光笔浅黄涂列 + 小黄纸条标签 */
+.cg-col.is-today{background:rgba(255,217,61,.10);box-shadow:none}
+.cg-head.is-today{color:var(--ink);font-weight:700;box-shadow:none}
+.cg-head.is-today .cg-date{color:var(--graphite);font-weight:600}
+.cg-today-tag{display:inline-block;margin-left:3px;padding:0 4px;background:rgba(255,217,61,.82);color:var(--ink);border:none;border-radius:2px;font-size:7px;font-weight:700;line-height:1.6;letter-spacing:0;vertical-align:1px}
+.course-now-tag{border:none;border-radius:2px;background:rgba(255,217,61,.65);color:var(--ink);font-weight:700;padding:1px 6px}
+
+/* 时间轴任务条：手账小纸条样式（圆角纸条 + 铅笔虚线外框 + 科目色侧签 + 淡黄纸影；轴上菱形改小圆点） */
+.dt-block{border:1.3px dashed rgba(44,44,44,.42);border-left:3px solid var(--ink);border-radius:5px;background-color:#fff9ec;box-shadow:2px 2px 0 rgba(255,217,61,.35);padding:2px 7px}
+.dt-block.subj-0,.dt-block.subj-1,.dt-block.subj-2,.dt-block.subj-3,.dt-block.subj-4,.dt-block.subj-5,.dt-block.subj-6{border-left-style:solid}
+.dt-block::before{left:-15px;width:7px;height:7px;margin-top:-4px;border-radius:50%;background:#fffef5;border:1.5px solid var(--ink);transform:none}
+.dt-block.is-done{box-shadow:none}
+.dt-block.is-expired{border-color:#d9483b;border-left-color:#d9483b;border-left-style:solid}
+
+/* 日历页任务总览长按交互与修改弹窗 */
+.task-row:not(.is-course){-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;cursor:pointer;border-radius:4px;padding-left:6px;padding-right:6px;margin:0 -6px;transition:background-color 150ms linear}
+.task-row:not(.is-course):active{background:rgba(255,217,61,.24)}
+.cal-list-hint{font-size:11px;margin:16px 0 2px;color:var(--graphite)}
+.task-menu-stack{display:flex;flex-direction:column;gap:12px;margin-top:12px}
+.task-menu-stack .btn{width:100%}
+.edit-prio-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:2px}
+.edit-prio{display:flex;align-items:center;justify-content:center;gap:7px;padding:10px 6px;border:1.8px dashed rgba(44,44,44,.4);border-radius:4px;background:#fffef5;font-size:13px;font-weight:700;color:var(--ink);cursor:pointer;-webkit-tap-highlight-color:transparent}
+.edit-prio .prio-dot{width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:10px;line-height:1;font-weight:700}
+.edit-prio.p-high .prio-dot{background:#d9483b}
+.edit-prio.p-medium .prio-dot{background:#e0a020}
+.edit-prio.p-low .prio-dot{background:#22a35a}
+.edit-prio.p-high.is-active{border-color:#d9483b;border-style:solid;background:#fff2f0}
+.edit-prio.p-medium.is-active{border-color:#c98c12;border-style:solid;background:#fff8e1}
+.edit-prio.p-low.is-active{border-color:#22a35a;border-style:solid;background:#eef9f2}
+
+/* 课程页顶栏紧凑重排：固定两行（学期 + 设置 / 周次切换 + 日期范围），把纵向空间还给课表网格 */
+.course-top-compact{margin:0;padding:0}
+.course-line1{display:flex;flex-wrap:nowrap;align-items:center;gap:8px;margin:0;padding:0 0 8px;border-bottom:0}
+.course-line1 .course-weekname{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:700;color:var(--ink)}
+.course-line1 .course-now-tag{flex:none;margin-left:0;padding:1px 6px;font-size:10px;line-height:1.4}
+.course-line1 .course-settings-btn{flex:none;margin-left:auto;min-height:30px;height:30px;padding:3px 10px;font-size:11px}
+.course-top-compact .course-weekbar{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;margin:0;padding:0 0 8px;border-bottom:1.5px dashed rgba(44,44,44,.3)}
+.course-top-compact .course-weekbar .wk-step{flex:none;width:32px;height:32px;min-height:32px;padding:0;font-size:18px}
+.course-top-compact .course-week-select{flex:0 0 auto;width:96px;min-width:0;height:32px;padding:0 24px 0 6px;font-size:13px;font-weight:700;text-align:center;background-position:calc(100% - 6px) center;background-size:12px 12px}
+.course-top-compact .course-weekrange{flex:1 1 auto;min-width:0;font-size:12px;color:var(--graphite);white-space:nowrap;text-align:left;overflow:hidden;text-overflow:ellipsis;margin-left:2px}
+.course-top-compact .course-weekbar .wk-today{flex:none;width:auto;height:32px;min-height:32px;padding:0 8px;font-size:11px;letter-spacing:0;white-space:nowrap}
+.cg-wrap{margin:4px -2px 0}
+/* 课表表头统一两行定高对齐：今天标签与周几同行，日期独立一行 */
+.cg-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;align-content:center;column-gap:2px;row-gap:1px;height:40px;padding:2px 1px 6px;box-sizing:border-box;line-height:1.2}
+.cg-head .cg-day-label{flex:none;font-size:11px;white-space:nowrap}
+.cg-head .cg-date{flex-basis:100%;display:block;text-align:center;margin-top:1px;font-size:8px;line-height:1.2}
+.cg-head .cg-today-tag{flex:none;margin-left:0;padding:0 2px;font-size:6.5px;line-height:1.5}
+
+/* 课程页新布局：三线设置图标在学期名前；横轴两端换周箭头，交叉格放周数（双击回本周） */
+.course-top-bar{display:flex;align-items:center;gap:10px;margin:0;padding:0 0 8px;border-bottom:1.5px dashed rgba(44,44,44,.3)}
+.course-menu-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:34px;height:31px;padding:0;border:1.6px dashed rgba(44,44,44,.55);border-radius:4px;background:#fffef5;color:var(--ink)}
+.course-menu-btn svg{width:18px;height:18px;display:block}
+.course-menu-btn:active{background:rgba(255,217,61,.4);transform:translate(1px,1px)}
+.course-top-bar .course-weekname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:700;color:var(--ink)}
+.cg-headrow.has-wk-ctrl{grid-template-columns:56px repeat(7,minmax(0,1fr)) 26px;border-bottom:1.5px dashed rgba(44,44,44,.4)}
+.cg.has-wk-ctrl .cg-body{margin-right:26px}
+.cg.has-wk-ctrl .cg-times{width:56px}
+.cg-corner.has-week{display:flex;align-items:center;justify-content:space-between;gap:2px;padding:0 2px 6px 1px;box-sizing:border-box}
+.cg-wk-arrow{flex:none;display:inline-flex;align-items:center;justify-content:center;width:21px;height:27px;padding:0;border:1.4px dashed rgba(44,44,44,.5);border-radius:4px;background:#fffef5;color:var(--ink);font-size:15px;font-weight:700;line-height:1}
+.cg-wk-arrow:disabled{opacity:.45;border-style:dotted}
+.cg-wk-arrow:not(:disabled):active{background:rgba(255,217,61,.45);transform:translateY(1px)}
+.cg-week-num{flex:none;display:inline-flex;align-items:baseline;justify-content:center;gap:1px;padding:3px 1px;border:0;background:transparent;color:var(--ink);cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none;line-height:1}
+.cg-week-num b{font-size:13px;font-weight:800}
+.cg-week-num small{font-size:9px;font-weight:700}
+.cg-week-num:active{color:#a98d16}
+.cg-axis-side{display:flex;align-items:center;justify-content:center;padding-bottom:6px}
+.cg-axis-side .cg-wk-arrow{width:23px}
+.cg-corner{padding:0 0 5px;text-align:left}
+
+/* 主按钮去黑块：改为马克笔黄底 + 墨色字 + 虚线墨边 + 小青色硬偏移（贴合手账高亮笔语言） */
+.btn.primary{background:#ffd93d;color:#2c2c2c;border:1.8px dashed var(--ink);box-shadow:2px 2px 0 #4ecdc4}
+.btn.primary:hover{background:#ffe163;color:#2c2c2c}
+.btn.primary:active{transform:translate(2px,2px);box-shadow:none;background:rgba(255,217,61,.75)}
+
+/* 周期任务批量添加结果清单 */
+.recur-ok-list{max-height:180px;overflow-y:auto;border:1.5px dashed rgba(44,44,44,.3);border-radius:4px;padding:8px 12px;margin:4px 0 8px;background:#fffef5;font-size:13px}
+.recur-ok-list li{padding:3px 0;list-style:none}
+.recur-skip{margin-top:10px;padding-top:8px;border-top:1.5px dashed rgba(44,44,44,.25);font-size:12px;color:var(--graphite)}
+.recur-skip ul{margin-top:4px}
+.recur-skip li{font-size:12px;list-style:none;padding:2px 0}
+
+/* 课表表头高度严格对齐：固定两行网格轨道（上行周几+标签 18px，下行日期 13px），各列日期行起点完全一致 */
+.cg-head{display:grid;grid-template-rows:18px 13px;align-items:center;justify-items:center;height:37px;padding:2px 0 4px;box-sizing:border-box;line-height:1}
+.cg-day-top{display:inline-flex;align-items:center;justify-content:center;gap:2px;height:18px;white-space:nowrap;line-height:1}
+.cg-head .cg-day-label{font-size:11px;line-height:1;font-weight:600;color:var(--ink)}
+.cg-head.is-today .cg-day-label{font-weight:600}
+.cg-head .cg-today-tag{display:inline-flex;align-items:center;justify-content:center;height:11px;padding:0 2px;margin:0;font-size:6.5px;line-height:1;border-radius:2px;vertical-align:middle;background:rgba(255,217,61,.82);color:var(--ink);border:none}
+.cg-head .cg-date{display:block;grid-row:2;text-align:center;font-size:8px;line-height:1;height:13px;font-weight:400;font-variant-numeric:tabular-nums}
+.cg-head.is-today .cg-date{color:var(--ink);font-weight:500}
+
+/* 首页学习时间轴设置条：奶白便签小卡 + 黄色「修改」按钮 */
+.study-axis-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;margin:0 0 14px;border:1.6px dashed rgba(44,44,44,.5);border-radius:4px;background:#fffef5;box-shadow:2px 2px 0 rgba(255,217,61,.45)}
+.sab-text{display:flex;align-items:baseline;gap:10px;min-width:0}
+.sab-label{font-size:12px;color:var(--graphite);font-weight:600}
+.sab-time{font-size:15px;font-weight:800;color:var(--ink);letter-spacing:.02em}
+.study-axis-bar .sab-edit{flex:none;min-height:32px;padding:5px 14px;font-size:12px;background:#ffd93d;color:#2c2c2c;border:1.6px dashed var(--ink);box-shadow:none}
+.study-axis-bar .sab-edit:active{transform:translate(1px,1px)}
+
+/* 课表格子完整显示教室：允许教室换行不省略号截断，课名最多 3 行给教室留位置 */
+.cg-block{padding:4px 2px 3px}
+.cg-block strong{-webkit-line-clamp:3}
+.cg-room{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word;overflow-wrap:anywhere;font-size:8px;line-height:1.25;color:var(--ink)}
+
+/* 课表区块完整显示课名、教室、老师：全部允许自然换行，取消 line-clamp 与省略号，配合自适应 --cg-row 行高 */
+.cg-block{overflow:visible;padding:4px 2px 4px;justify-content:flex-start}
+.cg-block strong{display:block;-webkit-line-clamp:unset;-webkit-box-orient:initial;overflow:visible;font-size:9.5px;font-weight:700;line-height:1.25;white-space:normal;word-break:break-all;text-overflow:clip}
+.cg-room{display:block;font-size:8px;line-height:1.25;white-space:normal;word-break:break-word;overflow-wrap:anywhere;overflow:visible;text-overflow:clip;color:var(--ink)}
+.cg-teacher{display:block;font-size:8px;line-height:1.25;color:var(--graphite);white-space:normal;word-break:break-word;overflow-wrap:anywhere;overflow:visible;text-overflow:clip;margin-top:1px}
+.course-preview .course-room{max-width:86px;white-space:normal;overflow:visible;text-overflow:clip;line-height:1.35;text-align:right;flex:none}
+
+/* 新建任务 / 课程抓取弹窗内部布局（不用下拉框） */
+.modal-nl{align-items:stretch;margin-top:10px}
+.modal-nl .btn{flex:none;padding:0 12px;font-size:12px}
+.modal-divider{border-top:1.5px dashed rgba(44,44,44,.3);margin:14px 0 12px}
+.modal-draft-note{margin-bottom:12px}
+.modal-bd{margin-top:14px}
+.bd-toggle{margin-bottom:8px}
+.bd-form-card{margin-top:6px;padding:10px;border:1.5px dashed rgba(44,44,44,.35);border-radius:4px;background:#fffef5}
+.modal-cancel-row{margin-top:14px}
+.course-modal-inputs{margin-top:12px}
+.modal-course-preview{margin-top:14px}
+.course-import-sem-field{margin:10px 0}
+.course-modal-foot{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;padding-top:12px;border-top:1.5px dashed rgba(44,44,44,.28)}
+.course-fetch-entry{margin-top:6px}
+
+/* URL 输入框与时间/文本输入框统一虚线手账边框 */
+input[type="url"]{width:100%;padding:12px 14px;border:1.5px dashed rgba(44,44,44,.5);border-radius:4px;background-color:#fffef5;color:var(--ink);font-family:var(--font-sans);font-size:16px;line-height:1.5;outline:none;-webkit-appearance:none;appearance:none}
+input[type="url"]:focus{border-color:#e05858;border-style:solid;box-shadow:2px 2px 0 rgba(255,217,61,.7)}
+
+/* 首页日期后紧凑「学习时间轴」胶囊按钮（不再占整行横条） */
+.home-top{align-items:center;gap:8px;flex-wrap:nowrap;margin-bottom:14px}
+.home-top h1{flex:none;min-width:0}
+.axis-chip{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:2px;padding:4px 6px 4px 9px;border:1.5px dashed rgba(44,44,44,.5);border-radius:4px;background:#fffef5;color:var(--ink);font-size:12px;font-weight:700;line-height:1.3;white-space:nowrap;box-shadow:1.5px 1.5px 0 rgba(255,217,61,.4)}
+.axis-chip:active{transform:translate(1px,1px);box-shadow:none}
+.axis-chip .axis-chip-tag{background:#ffd93d;color:#2c2c2c;font-size:10px;font-weight:700;line-height:1.4;padding:1px 5px;border-radius:2px}
+
+/* 学习时间轴熬夜温柔提醒卡片 */
+.axis-warm-msg{margin:14px 0 6px;padding:14px 16px;border:1.5px dashed rgba(44,44,44,.35);border-left:4px solid #ffd93d;border-radius:4px;background:rgba(255,217,61,.2);font-size:15px;font-weight:700;line-height:1.75;color:var(--ink)}
+
+/* 冲突解决弹窗：初始收起列表 + 点击展开编辑 */
+.cf-hint-error{margin:10px 0 4px;font-size:12px;padding:8px 10px}
+.cf-sec-title{font-size:12px;font-weight:700;color:var(--graphite);margin:12px 0 6px}
+.cf-item{border:1.5px dashed rgba(44,44,44,.4);border-radius:4px;background:#fffef5;margin-bottom:8px;overflow:hidden}
+.cf-item.is-open{border-style:solid;border-color:rgba(44,44,44,.65);box-shadow:2px 2px 0 rgba(255,217,61,.4)}
+.cf-row-head{width:100%;display:flex;align-items:center;gap:8px;padding:10px;text-align:left;background:transparent;color:var(--ink)}
+.cf-badge{flex:none;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:rgba(255,217,61,.8);color:#2c2c2c}
+.cf-badge.is-old{background:rgba(78,205,196,.25)}
+.cf-badge.is-course{background:#eceff4;color:#5a5f6b}
+.cf-row-main{flex:1;min-width:0}
+.cf-row-title{display:block;font-size:13px;font-weight:700;overflow-wrap:anywhere;line-height:1.35}
+.cf-row-time{display:block;font-size:11px;color:var(--graphite);margin-top:2px}
+.cf-toggle-hint{flex:none;font-size:11px;color:var(--accent);font-weight:700}
+.cf-edit-body{padding:2px 10px 10px;border-top:1.5px dashed rgba(44,44,44,.2)}
+.cf-edit-body .field{margin-top:8px}
+.cf-edit-body input{font-size:14px;padding:8px 10px}
+.cf-course-detail{padding:4px 10px 10px;border-top:1.5px dashed rgba(44,44,44,.2);font-size:12px;color:var(--graphite);line-height:1.65}
+.cf-bottom-btns{margin-top:14px}
+
+.axis-warm-btns{flex-wrap:nowrap}
+.axis-warm-btns .btn{flex:1}
+
+.modal-err-box{margin-bottom:10px;font-size:12px;padding:10px 12px}
+
+.course-span-hint{margin:8px 2px 4px;font-size:12px}
+
+.modal-outwin-box{background:rgba(255,217,61,.16);border-color:rgba(44,44,44,.35);border-style:dashed;color:var(--ink)}
+.modal-outwin-box strong{font-size:13px;color:#c84343}
+.modal-outwin-box .outwin-msg{margin-top:5px;font-size:13px;line-height:1.65;color:var(--ink)}
+
+/* 课程表列加宽横滑 + 手账便签式课程区块（解决窄列竖排瘦高条问题） */
+.cg-wrap{overflow-x:auto;overflow-y:visible;-webkit-overflow-scrolling:touch;margin:4px -2px 0;padding:2px 2px 8px;scrollbar-width:none}
+.cg-wrap::-webkit-scrollbar{display:none}
+.cg.has-wk-ctrl{width:586px;min-width:586px}
+.cg-block{left:3px;right:3px;padding:5px 5px;border-radius:6px;border:1.4px dashed rgba(44,44,44,.42);border-left:3px solid rgba(44,44,44,.55);box-shadow:2px 2px 0 rgba(255,217,61,.38);gap:2px;overflow:visible}
+.cg-block.is-past{border-left-color:#b5aea3;background:#f3f0e9;box-shadow:none;opacity:.85}
+.cg-block strong{font-size:11px;line-height:1.3;color:var(--ink)}
+.cg-room{font-size:9px;line-height:1.25;color:var(--ink)}
+.cg-teacher{font-size:9px;line-height:1.25;color:var(--graphite)}
+.cg-col.is-today{background:rgba(255,217,61,.09);box-shadow:none}
+.cg-col{border-right-color:rgba(44,44,44,.12)}
+.cg-slot{border-bottom-color:rgba(44,44,44,.12)}
+
+/* 顶栏品牌图标：手账便签贴纸风（无钴蓝方块底、无方块投影） */
+.brand-mark{background:transparent;box-shadow:none;border-radius:0;width:36px;height:36px}
+.brand-mark svg{border-radius:0;overflow:visible}
+.brand-text strong{letter-spacing:.01em}
+
+.course-teacher-tag{color:var(--ink);font-weight:600;font-size:10px}
+
+/* AI 配置小字说明：默认 DeepSeek，支持其他兼容 OpenAI 的服务 */
+.ai-small-note{font-size:11px;line-height:1.55;color:var(--graphite);margin:0;letter-spacing:0;font-weight:400}
+.ai-top-note{margin:-4px 0 2px;padding:7px 10px;background:rgba(255,217,61,.16);border:1.4px dashed rgba(44,44,44,.28);border-radius:4px}
+
+/* 课程设置综合弹窗：上课时间 + 学期管理 直接同屏分区展示 */
+.cs-sec-title{font-size:14px;font-weight:800;color:var(--ink);margin:14px 0 8px;padding-left:8px;border-left:3px solid #ffd93d;line-height:1.3}
+.cs-sem-title{margin-top:20px;padding-top:0}
+.sheet .tt-card{padding:12px;margin-top:10px;box-shadow:none}
+.sheet .tt-period-row{padding:8px 0}
+.sheet .sem-block{margin-top:10px;padding-top:10px}
+.sheet .sem-block h4{font-weight:700;font-size:15px}
+.cs-close-row{margin-top:16px;padding-top:12px;border-top:1.5px dashed rgba(44,44,44,.3)}
+
+/* 隐藏原生日期/时间框自带的系统小图标（统一用手账风点击弹窗） */
+input[type="time"]::-webkit-calendar-picker-indicator,input[type="date"]::-webkit-calendar-picker-indicator{display:none!important;-webkit-appearance:none;opacity:0;width:0;height:0}
+input[type="date"],input[type="time"]{cursor:pointer}
+/* 除紧凑课表小格外给时间/日期框配一个小虚线箭头 */
+input[type="time"]:not([data-tt-period]),input[type="date"]{
+  background-image:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232c2c2c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:calc(100% - 10px) center;background-size:14px 14px;padding-right:32px
+}
+.tt-period-row input[type="time"]{background-image:none!important;padding-right:4px!important}
+
+/* 独立高一层选择弹窗（不覆盖底层弹窗 DOM） */
+.picker-backdrop{position:fixed;inset:0;z-index:120;display:flex;align-items:flex-end;justify-content:center;background:rgba(21,23,28,.36);animation:fade-in .15s ease-out}
+.picker-sheet{width:100%;max-width:560px;max-height:88dvh;overflow-y:auto;padding:20px var(--gutter) calc(20px + var(--safe-b));border-top:2px dashed var(--ink);border-radius:8px 8px 0 0;background:#fffef5;animation:sheet-up .2s ease-out}
+.pk-preview-box{margin:8px 0 14px;padding:10px;border:1.5px dashed rgba(44,44,44,.3);border-radius:6px;background:rgba(255,217,61,.22);text-align:center}
+.pk-preview-time{font-size:30px;font-weight:800;color:var(--ink);letter-spacing:.06em;font-variant-numeric:tabular-nums}
+.wheel-shell{position:relative;padding:0 6px}
+.wheel-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;position:relative}
+.wheel-col-wrap{text-align:center}
+.wheel-col-label{font-size:12px;font-weight:700;color:var(--graphite);height:20px;line-height:20px;margin-bottom:4px}
+.wheel-col{height:200px;overflow-y:auto;scroll-snap-type:y mandatory;-webkit-overflow-scrolling:touch;scrollbar-width:none;touch-action:pan-y;position:relative;border:1.4px dashed rgba(44,44,44,.3);border-radius:6px;background:#fffef5}
+.wheel-col::-webkit-scrollbar{display:none}
+.wheel-item{height:40px;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:500;color:var(--graphite);scroll-snap-align:center;font-variant-numeric:tabular-nums;cursor:pointer;transition:font-size 120ms ease,color 120ms ease}
+.wheel-item:first-child{margin-top:80px}
+.wheel-item:last-child{margin-bottom:80px}
+.wheel-item.is-on{font-size:20px;font-weight:800;color:var(--ink)}
+.wheel-center-band{position:absolute;top:104px;left:6px;right:6px;height:40px;background:rgba(255,217,61,.42);border-top:1.5px dashed rgba(44,44,44,.45);border-bottom:1.5px dashed rgba(44,44,44,.45);border-radius:4px;pointer-events:none;z-index:0}
+/* 注意：中心高亮带要压在两列容器背景之上、文字之下 → 把列背景去掉一层或用混合层级 */
+.wheel-grid{z-index:1}
+.wheel-col{background:transparent}
+.wheel-shell::before{content:"";position:absolute;left:6px;right:6px;top:24px;bottom:0;border:1.4px dashed rgba(44,44,44,.35);border-radius:6px;background:#fffef5;z-index:0}
+.wheel-center-band{z-index:1}
+.wheel-grid{z-index:2}
+
+.pk-cal-bar{margin-bottom:6px;justify-content:center;position:relative}
+.pk-cal-title{font-weight:800;font-size:16px;color:var(--ink)}
+.pk-nav-btn{width:34px;padding:6px 0;min-height:32px}
+.pk-cal-bar .pk-nav-btn:first-child{position:absolute;left:0}
+.pk-cal-bar .pk-nav-btn:nth-child(3){position:absolute;right:0}
+.pk-cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:5px;margin-top:6px}
+.pk-cal-head span{text-align:center;font-size:11px;font-weight:700;color:var(--graphite);padding:4px 0}
+.pk-day{aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;border-radius:6px;background:#fffef5;border:1.4px dashed rgba(44,44,44,.18);font-size:14px;font-weight:600;color:var(--ink);cursor:pointer;padding:0}
+.pk-day.is-today{border-color:#2b8a82}
+.pk-day.is-pick{background:#ffd93d;border-color:var(--ink);border-style:solid;font-weight:800}
+.pk-btn-row{margin-top:16px}
+
+/* 日历三色基调不变（绿=适中、红=忙、蓝=课），调成温润手账彩笔色以适配奶白纸面 */
+.cal-ring.is-free{--cal-ring-color:#3d9c63}
+.cal-ring.is-busy{--cal-ring-color:#e35d4c}
+.cal-ring-course{stroke:#3d8bc4}
+.cal-ring-dot{background:#3d9c63}
+.cal-ring-dot.is-free{background:#3d9c63}
+.cal-ring-dot.is-busy{background:#e35d4c}
+.cal-ring-dot.is-course{background:#3d8bc4}
+.cal-ring circle{stroke-width:3.2;stroke-linecap:round}
+.cal-ring-track{stroke:rgba(44,44,44,.11)}
+.cal-foot{align-items:center}
+
+/* 日历圆环略放大清晰可读，图例三项均匀间距 */
+.cal-ring svg{width:16px;height:16px}
+.cal-legend{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cal-lg-item{display:inline-flex;align-items:center;gap:3px}
+.cal-lg-item .cal-ring-dot{margin:0}
+
+/* 苹果式圆柱滚轮：3D 曲面倾角 + 光学景深（上下渐隐模糊），保留手账纸色与马克笔黄高亮带 */
+.picker-sheet{border-radius:12px 12px 0 0}
+.wheel-shell{position:relative;padding:0 2px}
+.wheel-shell::before{border-radius:10px;border:1.4px dashed rgba(44,44,44,.4);background:#fffef5;top:24px}
+.wheel-col{border-radius:10px;border:none;background:transparent;perspective:360px;perspective-origin:50% 50%;-webkit-perspective:360px}
+.wheel-item{font-size:18px;font-weight:600;color:var(--ink);transform-origin:50% 50%;will-change:transform,opacity;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+.wheel-item.is-on{font-weight:800;color:var(--ink)}
+.wheel-center-band{border-radius:8px;background:rgba(255,217,61,.36);border-top:1.5px dashed rgba(44,44,44,.5);border-bottom:1.5px dashed rgba(44,44,44,.5)}
+.wheel-shade-top{position:absolute;left:2px;right:2px;top:24px;height:58px;border-radius:10px 10px 0 0;background:linear-gradient(to bottom,rgba(255,254,245,.96) 8%,rgba(255,254,245,.55) 55%,rgba(255,254,245,0) 100%);pointer-events:none;z-index:10}
+.wheel-shade-bottom{position:absolute;left:2px;right:2px;bottom:0;height:58px;border-radius:0 0 10px 10px;background:linear-gradient(to top,rgba(255,254,245,.96) 8%,rgba(255,254,245,.55) 55%,rgba(255,254,245,0) 100%);pointer-events:none;z-index:10}
+
+/* 拉开日历蓝与绿的区分度：绿偏纯草绿、蓝偏纯正天蓝，蓝色不混青绿 */
+.cal-ring.is-free{--cal-ring-color:#3fa845}
+.cal-ring-course{stroke:#2474e0}
+.cal-ring-dot{background:#3fa845}
+.cal-ring-dot.is-free{background:#3fa845}
+.cal-ring-dot.is-course{background:#2474e0}
+
+.cal-foot{flex-direction:column;align-items:flex-start;gap:6px}
+
+/* 所有「课」小标识统一与日历课程标识同色（#2474e0 天蓝） */
+.dt-course-mark,.task-row-course{background:#2474e0;color:#fff}
+
+/* 所有「课」小标识统一与日历课程标识同色（#2474e0 天蓝） */
+.dt-course-mark,.task-row-course{background:#2474e0;color:#fff}
+
+input[type='date'],input[type='time']{touch-action:manipulation}

@@ -101,6 +101,7 @@
     '- minutes：10–480 的整数，按 5 取整；有时间段时等于该时间段的长度（end − start）；没有时间段时按明说的时长，未说明按 60 估；\n' +
     '- deadline：格式 YYYY-MM-DD HH:MM，就是「日期」加截止时刻，按当前时间 now 与用户话里的日期推算；有时间段时取该时间段的结束时刻；没有时间段时按截止词推算：只说到时刻就用该时刻，只说到日期用当天 22:00，没提到日期时今天 22:00 未到用今天 22:00，否则用明天 22:00；\n' +
     '- start / end（格式 HH:MM）：有时间段时必须填（end > start）；没有时间段时填 null。\n' +
+    '- 周期 / 区间重复任务（如「12月10日到1月10日，每周一早上十点完成作业」「1月5日到1月20日每天背英语 30 分钟」）：按规则展开成每个具体日期一条任务，每条的 deadline 为当天 end（或截止时刻），start / end 填当天时间段；日期全部换算成 YYYY-MM-DD，范围可达整月或跨月，逐条列全（单条任务别漏，也别把整段周期塞进同一天）；\n' +
     '\n' +
     '只输出 JSON 对象，不要 Markdown 或解释：\n' +
     '{"tasks":[{"title":"...","subject":"...","kind":"homework","priority":"medium","minutes":120,"deadline":"YYYY-MM-DD HH:MM","start":"HH:MM 或 null","end":"HH:MM 或 null"}]}';
@@ -146,7 +147,6 @@
     timetableErrors: [],
     courseWeek: null,
     taskForm: null,
-    conflictText: '',
     planOpen: false
   };
   var view = null, toastHost = null, modalHost = null, pendingReqs = {}, reqSeq = 0;
@@ -219,6 +219,19 @@
   function padId(id) { var n = parseInt(id, 10) || 0; return n < 10 ? '0' + n : '' + n; }
   // 日时间轴固定 06:00–23:00（17 小时 = 1020 分钟）；月历圆环弧长按「当天任务总时长 ÷ 1020」、颜色按未完成任务的闲忙档位
   var AXIS_START = 6 * 60, AXIS_END = 23 * 60, AXIS_SPAN = AXIS_END - AXIS_START;
+  var AXIS_STORE_KEY = 'shixi_study_axis_v1';
+  function loadAxisWindow() {
+    var raw = readStore(AXIS_STORE_KEY, null) || {};
+    var s = Number(raw.s), e = Number(raw.e);
+    if (!isFinite(s) || !isFinite(e) || s < 0 || e > 1440 || e - s < 30) return { s: 6 * 60, e: 23 * 60 };
+    return { s: Math.round(s), e: Math.round(e) };
+  }
+  function setAxisWindow(s, e) {
+    s = Math.max(0, Math.round(s)); e = Math.min(1440, Math.round(e));
+    if (!(e > s)) { s = 6 * 60; e = 23 * 60; }
+    AXIS_START = s; AXIS_END = e; AXIS_SPAN = e - s;
+  }
+  (function () { var w = loadAxisWindow(); setAxisWindow(w.s, w.e); })();
   var LOAD_LABELS = { free: '闲', medium: '适中', busy: '忙' };
   // 当天任务总时长占 06:00–23:00 时间轴的百分数（圆环弧长）：非零至少 1%，向上取整，封顶 100%
   function dayFillPct(minutes) {
@@ -238,7 +251,7 @@
     return {
       taskMinutes: task, courseMinutes: course, totalMinutes: total,
       totalPct: totalPct, coursePct: coursePct,
-      busy: (total / 1020) > 0.5
+      busy: (total / AXIS_SPAN) > 0.5
     };
   }
 
@@ -263,7 +276,7 @@
   var AXIS_BASE_HOUR_PX = 26, AXIS_MIN_BLOCK_GAP_PX = 22, AXIS_MAX_HOUR_PX = 150;
   function axisHourPx(geos, baseHourPx, minGapPx, maxHourPx) {
     var base = baseHourPx || AXIS_BASE_HOUR_PX, minGap = minGapPx || AXIS_MIN_BLOCK_GAP_PX, maxHour = maxHourPx || AXIS_MAX_HOUR_PX;
-    var need = 17 * base;
+    var spanH = AXIS_SPAN / 60, need = spanH * base;
     var tops = [];
     (geos || []).forEach(function (g) {
       if (g && g.top >= 0 && g.top < 100) {
@@ -276,7 +289,7 @@
       var gap = tops[i] - tops[i - 1];
       if (gap > 0) need = Math.max(need, minGap * 100 / gap);
     }
-    var hour = Math.ceil((need / 17) * 2 - 1e-9) / 2;
+    var hour = Math.ceil((need / spanH) * 2 - 1e-9) / 2;
     hour = Math.max(base, Math.min(maxHour, hour));
     return hour === Math.floor(hour) ? Math.floor(hour) : hour;
   }
@@ -287,6 +300,11 @@
   }
   function writeStore(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  }
+  // 兼容用户填「https://host/v1」或直接粘贴完整「.../chat/completions」地址
+  function chatCompletionsUrl(base) {
+    var b = String(base || '').trim().replace(/\/+$/, '');
+    return /\/chat\/completions$/i.test(b) ? b : b + '/chat/completions';
   }
   function getSettings() {
     var s = readStore(KEYS.settings, null) || {};
@@ -516,9 +534,9 @@
   var PERIOD_DEFAULT = { '上午': 540, '早上': 540, '早晨': 540, '中午': 720, '下午': 900, '傍晚': 1080, '晚上': 1200, '夜里': 1260, '晚': 1200 };
   function ruleDeadline(text, now) {
     var day = null;
-    var m = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(text);
+    var m = /([0-9一二两三四五六七八九十]{1,3})\s*月\s*([0-9一二两三四五六七八九十]{1,3})\s*[日号]?/.exec(text);
     if (m) {
-      var mm = parseInt(m[1], 10), dd = parseInt(m[2], 10);
+      var mm = cnToInt(m[1]) || 0, dd = cnToInt(m[2]) || 0;
       var cand = new Date(now.getFullYear(), mm - 1, dd);
       if (cand.getMonth() === mm - 1 && cand.getDate() === dd) {
         var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -566,9 +584,9 @@
     return atDate(day, clock);
   }
   function ruleDayOf(text, now) {
-    var m = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(text);
+    var m = /([0-9一二两三四五六七八九十]{1,3})\s*月\s*([0-9一二两三四五六七八九十]{1,3})\s*[日号]?/.exec(text);
     if (m) {
-      var mm = parseInt(m[1], 10), dd = parseInt(m[2], 10);
+      var mm = cnToInt(m[1]) || 0, dd = cnToInt(m[2]) || 0;
       var cand = new Date(now.getFullYear(), mm - 1, dd);
       if (cand.getMonth() === mm - 1 && cand.getDate() === dd) {
         var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -693,10 +711,10 @@
   var TITLE_FILLER_RE = /^(我|我要|我得|我想|我得要|我要把|把|将|去|来|再去|先|先要|今天|明天|后天|今晚|今早|明早|明晚|然后|接着|另外|还有|以及|这个|那个|一下)$/;
   function cleanTitle(raw) {
     var text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
-    text = text.replace(/考前/g, '\u0001').replace(/要点/g, '\u0002');
+    text = text.replace(/考前/g, '\u0001').replace(/要点/g, '\u0002').replace(/晚自习/g, '\u0003');
     [/(今天|今日|明天|明日|后天|大后天|今晚|今早|明早|明晚)/g,
       /(下+)?(?:周|星期|礼拜)[一二三四五六日天]/g,
-      /\d{1,2}\s*月\s*\d{1,2}\s*[日号]?/g,
+      /[0-9一二两三四五六七八九十]{1,3}\s*月\s*[0-9一二两三四五六七八九十]{1,3}\s*[日号]?/g,
       /\d+\s*天后/g,
       /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/g,
       /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:到|至|~|～|－|—|–|-)\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?/g,
@@ -708,10 +726,10 @@
       /(\d+(?:\.\d+)?\s*(?:个)?\s*小时半?|\d+\s*分钟|半小时|一个半小时|一个半钟头)/g
     ].forEach(function (re) { text = text.replace(re, ' '); });
     text = text.replace(TITLE_NOISE_RE, ' ');
-    text = text.replace(/^(周末|月末|月底|月中|年初|年底|学期末|放学|上课|下课|开学|早八|晚自习)\s*/, '');
+    text = text.replace(/^(周末|月末|月底|月中|年初|年底|学期末|放学|上课|下课|开学|早八|晚自习)(?=\S)/, '');
     text = text.replace(/[，。；、,.;：:！!？?\s]+/g, ' ').trim();
     var tokens = text.split(' ').filter(function (tok) { return tok && !TITLE_FILLER_RE.test(tok); });
-    var out = tokens.join(' ').trim().replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '').replace(/\u0001/g, '考前').replace(/\u0002/g, '要点').replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '');
+    var out = tokens.join(' ').trim().replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '').replace(/\u0001/g, '考前').replace(/\u0002/g, '要点').replace(/\u0003/g, '晚自习').replace(/^[–—~～\-－ ]+|[–—~～\-－ ]+$/g, '');
     if (out.length < 2) out = '学习任务';
     if (out.length > 40) out = out.slice(0, 39) + '…';
     return out;
@@ -869,6 +887,203 @@
     return drafts.length ? drafts : [ruleParseTaskText(source, now)];
   }
 
+
+
+  // ------------------------------------------------------------------ 周期 / 日期范围口语解析（本地精确展开日期）
+  var MAX_REPEAT_TASKS = 60;
+  var DATE_TOK_SRC = '(?:\\d{4}\\s*年\\s*[0-9一二两三四五六七八九十]{1,3}\\s*月\\s*[0-9一二两三四五六七八九十]{1,3}\\s*[日号]?|\\d{4}[-\\/.]\\d{1,2}[-\\/.]\\d{1,2}|[0-9一二两三四五六七八九十]{1,3}\\s*月\\s*[0-9一二两三四五六七八九十]{1,3}\\s*[日号]?|\\d{1,2}[\\/.]\\d{1,2}|大后天|后天|明天|明日|今天|今日|[0-9一二两三四五六七八九十]{1,3}\\s*天后|下+(?:周|星期|礼拜)[一二三四五六日天])';
+  var DATE_RANGE_RE = new RegExp('(从|自)?\\s*(' + DATE_TOK_SRC + ')\\s*(?:开始)?\\s*(?:到|至|—|–|~|～|－|-)\\s*(' + DATE_TOK_SRC + ')');
+
+  // 解析单个日期片段（支持 2027年1月5日 / 十二月十日 / 1月十号 / 12-31 / 明天 / 3天后 / 下周一）；refYear 指定参考年份
+  function parseOneDateToken(tok, now, refYear) {
+    var t = String(tok || '').replace(/\s+/g, '');
+    if (!t) return null;
+    var y = null, m = null, d = null, mm;
+    mm = /^(\d{4})(?:年|[-\/.])(\d{1,2})(?:月|[-\/.])(\d{1,2})[日号]?$/.exec(t);
+    if (mm) { y = parseInt(mm[1], 10); m = parseInt(mm[2], 10); d = parseInt(mm[3], 10); }
+    if (y == null) {
+      mm = /^([0-9一二两三四五六七八九十]{1,3})月([0-9一二两三四五六七八九十]{1,3})[日号]?$/.exec(t) || /^(\d{1,2})[\/\.](\d{1,2})$/.exec(t);
+      if (mm) { m = cnToInt(mm[1]); d = cnToInt(mm[2]); }
+    }
+    if (m != null && d != null) {
+      var baseY = y != null ? y : (refYear != null ? refYear : now.getFullYear());
+      var cand = new Date(baseY, m - 1, d);
+      if (cand.getMonth() !== m - 1 || cand.getDate() !== d || m < 1 || m > 12) return null;
+      if (y == null && refYear == null) {
+        var today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        if (cand.getTime() < today0.getTime() - 86400000) cand = new Date(baseY + 1, m - 1, d);
+      }
+      return cand;
+    }
+    var words = [['大后天', 3], ['后天', 2], ['明晚', 1], ['明早', 1], ['明天', 1], ['明日', 1], ['今天', 0], ['今日', 0], ['今晚', 0], ['今早', 0]];
+    for (var i = 0; i < words.length; i++) {
+      if (t === words[i][0]) return new Date(now.getFullYear(), now.getMonth(), now.getDate() + words[i][1]);
+    }
+    var ad = /^([0-9一二两三四五六七八九十]{1,3})天后$/.exec(t);
+    if (ad) return new Date(now.getFullYear(), now.getMonth(), now.getDate() + (cnToInt(ad[1]) || 0));
+    var wk = /^(下+)(?:周|星期|礼拜)([一二三四五六日天])$/.exec(t);
+    if (wk) {
+      var target = wk[2] === '天' ? 6 : '一二三四五六日'.indexOf(wk[2]);
+      var ahead = (target - weekdayIndex(now) + 7) % 7 + wk[1].length * 7;
+      var base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      return addDays(base, ahead);
+    }
+    return null;
+  }
+  function day0Of(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); }
+
+  // 提取日期范围（如「十二月十日到1月十日」「从明天起到1月20日」「2026-12-10至2027-01-10」）
+  function parseRecurDateRange(text, now) {
+    var m = DATE_RANGE_RE.exec(text);
+    if (!m) return null;
+    var startD = parseOneDateToken(m[2], now, null);
+    if (!startD) return null;
+    var endTok = m[3], endD = null;
+    var hasExplicitYear = /^\d{4}/.test(endTok.replace(/\s+/g, ''));
+    if (hasExplicitYear || /今天|明天|明日|今日|后天|大后天|天后|下周|下个/.test(endTok)) {
+      endD = parseOneDateToken(endTok, now, startD.getFullYear());
+    } else {
+      endD = parseOneDateToken(endTok, now, startD.getFullYear());
+      if (!endD) return null;
+      // 跨年区间：1月结束晚于12月开始 → 结束年份顺延一年
+      if (endD.getTime() < startD.getTime()) endD = new Date(startD.getFullYear() + 1, endD.getMonth(), endD.getDate());
+    }
+    if (!endD || endD.getTime() < startD.getTime()) return null;
+    return { startDay: day0Of(startD), endDay: day0Of(endD), raw: m[0] };
+  }
+
+  function wkCharToNum(ch) {
+    ch = String(ch || '');
+    if (ch === '日' || ch === '天') return 7;
+    if (/^[1-7]$/.test(ch)) return parseInt(ch, 10);
+    return '一二三四五六'.indexOf(ch) >= 0 ? '一二三四五六'.indexOf(ch) + 1 : null;
+  }
+  // 提取每周重复规则：每天 / 隔天 / 工作日 / 周末 / 周一到周五 / 每周一、三、五 / 每周（未指定星期则用开始日期的星期）
+  function parseWeeklyDays(text, startDay) {
+    if (/工作日/.test(text)) return { mode: 'weekly', days: [1, 2, 3, 4, 5], label: '工作日' };
+    if (/(?:每)?周末/.test(text) && !/周[一二三四五六日天]/.test(text)) return { mode: 'weekly', days: [6, 7], label: '周末' };
+    if (/隔天|每两天|每2天/.test(text)) return { mode: 'daily', interval: 2, label: '每两天' };
+    if (/每天|每日|天天/.test(text)) return { mode: 'daily', interval: 1, label: '每天' };
+    var rangeM = /(?:周|星期|礼拜)([一二三四五六日天1-7])\s*(?:到|至|—|–|~|－|-)\s*(?:周|星期|礼拜)?([一二三四五六日天1-7])/.exec(text);
+    if (rangeM) {
+      var a = wkCharToNum(rangeM[1]), b = wkCharToNum(rangeM[2]);
+      if (a && b) {
+        var days = [], cur = a;
+        for (var guard = 0; guard < 7; guard++) { days.push(cur); if (cur === b) break; cur = cur === 7 ? 1 : cur + 1; }
+        return { mode: 'weekly', days: days, label: rangeM[0] };
+      }
+    }
+    var found = [], m;
+    var reUnit = /(?:周|星期|礼拜)([一二三四五六日天1-7])/g;
+    while ((m = reUnit.exec(text)) !== null) { var n1 = wkCharToNum(m[1]); if (n1 && found.indexOf(n1) < 0) found.push(n1); }
+    if (/每周|每星期|每礼拜/.test(text)) {
+      // 兼容「每周一、三、五」里省略「周」的后续数字
+      var tailRe = /[、,，和跟与]\s*([一二三四五六日天1-7])(?![0-9月日号点:])/g;
+      while ((m = tailRe.exec(text)) !== null) { var n2 = wkCharToNum(m[1]); if (n2 && found.indexOf(n2) < 0) found.push(n2); }
+      if (!found.length) {
+        var wd0 = weekdayIndex(startDay) + 1;
+        return { mode: 'weekly', days: [wd0], label: '每周' + WEEKDAYS[wd0 - 1] };
+      }
+      found.sort(function (x, y) { return x - y; });
+      return { mode: 'weekly', days: found, label: found.map(function (d) { return WEEKDAYS[d - 1]; }).join('、') };
+    }
+    if (found.length >= 2) return { mode: 'weekly', days: found, label: found.map(function (d) { return WEEKDAYS[d - 1]; }).join('、') };
+    return null;
+  }
+
+  // 去掉周期句里的时间表达后，把日期、星期短语也清掉，提取干净的任务标题
+  function cleanRecurTitle(text, rangeRaw) {
+    var t = String(text || '');
+    if (rangeRaw) t = t.replace(rangeRaw, ' ');
+    t = t.replace(/(?:每(?:周|星期|礼拜)|周|星期|礼拜)(?:的)?\s*[一二三四五六日天1-7](?:\s*(?:[、,，和跟与到至]|—|–|-)\s*(?:周|星期|礼拜)?\s*[一二三四五六日天1-7])*/g, ' ');
+    t = t.replace(/每(?:周|星期|礼拜)(?:的)?(?=\s*(?:早上|上午|下午|晚上|晚上|中午|早|晚|[0-9]|[，,。]|$))/g, ' ');
+    t = t.replace(/每天|每日|天天|工作日|每周末|周末|隔天|每两天|每\s*\d+\s*天|单周|双周|隔周/g, ' ');
+    t = t.replace(/(^|[\s，,、])(从|自|开始)(?=[\s，,、]|$)/g, ' ');
+    return cleanTitle(t).replace(/^起\s+/, '').trim() || cleanTitle(t);
+  }
+
+  // 周期任务的时间段：优先明确起止范围；单个钟点（早上十点 / 19:30）视为开始时刻，时长取明说的时长（默认 60 分钟）
+  function extractRecurTime(text) {
+    var s = String(text || '').replace(/～|~|—|–|－/g, '-');
+    // 明确的钟点区间（含冒号如 10:00-11:30，或「十点 到 十一点半」）
+    var hasColonRange = /(\d{1,2}):(\d{2})\s*(?:到|至|-|~)\s*(\d{1,2}):(\d{2})/.test(s);
+    var hasDianRange = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(?:到|至|-)\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点/.test(s);
+    if (hasColonRange || hasDianRange) {
+      var r = extractTimeRange(s, new Date());
+      if (r) return { s: r[0], e: r[1] };
+    }
+    var pm = /(上午|早上|早晨|中午|下午|傍晚|晚上|夜里|晚)/.exec(s);
+    var period = pm ? pm[1] : '';
+    var one = /(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点\s*(半|\d{1,2}|[一二三四五六七八九十]{1,2})?|(\d{1,2}):(\d{2})/.exec(s);
+    var stMin = null;
+    if (one) {
+      var h, mnt = 0;
+      if (one[3] != null) { h = parseInt(one[3], 10); mnt = parseInt(one[4], 10) || 0; }
+      else { h = cnToInt(one[1]) || 0; mnt = one[2] === '半' ? 30 : (one[2] ? (cnToInt(one[2]) || 0) : 0); }
+      if (period === '下午' || period === '傍晚' || period === '晚上' || period === '夜里' || period === '晚') { if (h < 12) h += 12; }
+      else if (period === '中午' && h < 11) h += 12;
+      else if (period === '上午' && h === 12) h = 0;
+      if (h >= 0 && h < 24 && mnt >= 0 && mnt < 60) stMin = h * 60 + mnt;
+    }
+    if (stMin == null) {
+      stMin = period ? PERIOD_DEFAULT[period] : 19 * 60;
+    }
+    var dur = explicitDuration(s);
+    if (dur == null) dur = 60;
+    dur = Math.max(10, Math.min(480, Math.round(dur / 5) * 5));
+    return { s: stMin, e: Math.min(1440, stMin + dur) };
+  }
+
+  // 识别并展开「日期范围 + 周期规则 + 时间 + 内容」；不是周期句式返回 null
+  function ruleParseRecurringTasks(text, now) {
+    var src = String(text || '').replace(/\s+/g, ' ').trim();
+    // 周期特征词：每周 / 每星期 / 每天 / 隔天 / 工作日，或「周X到周X」「每周…」
+    if (!/(每周|每星期|每礼拜|每天|每日|天天|隔天|每两天|每2天|工作日|周[一二三四五六日天1-7]\s*(?:到|至))/.test(src)) return null;
+    var range = parseRecurDateRange(src, now);
+    var startDay, endDay, defaultEndNote = '';
+    if (range) {
+      startDay = range.startDay; endDay = range.endDay;
+    } else {
+      // 没写结束日期时：找「从X开始」，否则从今天/明天起默认 4 周（28 天）并明确告知
+      startDay = ruleDayOf(src, now) || new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      startDay = day0Of(startDay);
+      if (startDay.getTime() < day0Of(now).getTime()) startDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      endDay = addDays(startDay, 27);
+      defaultEndNote = '未指定结束日期，默认连续 4 周';
+    }
+    var wdRule = parseWeeklyDays(src, startDay);
+    if (!wdRule) return null;
+    var timeSpan = extractRecurTime(src);
+    var title = cleanRecurTitle(src, range ? range.raw : '');
+    if (title.length < 2) title = '学习任务';
+    // 推断科目 / 类型 / 优先级：复用关键词规则
+    var probe = ruleParseTaskText(title, now);
+    var day = new Date(startDay.getTime()), daysCount = Math.round(daysBetween(startDay, endDay)) + 1;
+    var mondayStart = addDays(startDay, -weekdayIndex(startDay));
+    var drafts = [], matchedTotal = 0, truncated = false;
+    for (var i = 0; i < daysCount && i < 370; i++) {
+      var cur = addDays(day, i);
+      var wno = weekdayIndex(cur) + 1;
+      var hit = false;
+      if (wdRule.mode === 'weekly') hit = wdRule.days.indexOf(wno) >= 0;
+      else hit = (i % wdRule.interval) === 0;
+      if (!hit) continue;
+      matchedTotal++;
+      if (drafts.length >= MAX_REPEAT_TASKS) { truncated = true; continue; }
+      var sTxt = clockText(timeSpan.s), eTxt = clockText(timeSpan.e);
+      var deadline = atDate(cur, timeSpan.e);
+      drafts.push({
+        title: title, subject: probe.subject || '其他', kind: probe.kind || 'homework', priority: probe.priority || 'medium',
+        minutes: Math.max(10, Math.min(480, Math.round((timeSpan.e - timeSpan.s) / 5) * 5)),
+        deadline: fmtDT(deadline), start: sTxt, end: eTxt
+      });
+    }
+    if (!matchedTotal) return null;
+    return {
+      matched: true, drafts: drafts, matchedTotal: matchedTotal, truncated: truncated,
+      ruleLabel: wdRule.label, rangeText: dateKey(startDay) + ' 至 ' + dateKey(endDay), defaultEndNote: defaultEndNote
+    };
+  }
 
   // ------------------------------------------------------------------ 课程表（AI 抓取 / 课程总览）
   var TIMETABLE_SECTIONS = [['morning', '上午', '08:00'], ['afternoon', '下午', '14:00'], ['evening', '晚上', '19:00']];
@@ -1070,7 +1285,8 @@
     '- name：课程名称（如「高等数学」「大学英语（3）」），保留课程名原文，不要带节次 / 教室 / 周次；\n' +
     '- day：星期几，周一 = 1、周二 = 2 … 周日 = 7；\n' +
     '- start / end：上课时间段，24 小时制 HH:MM。页面直接给了时间就直接用；给的是节次（如「第3-4节」「3,4节」）就按常见高校作息换算：1节 08:00–08:45、2节 08:55–09:40、3节 10:00–10:45、4节 10:55–11:40、5节 14:00–14:45、6节 14:55–15:40、7节 16:00–16:45、8节 16:55–17:40、9节 19:00–19:45、10节 19:55–20:40、11节 20:50–21:35、12节 21:40–22:25（「第3-4节」= 08:00–09:40 的连续区间；如果页面自带作息时间表，以页面的时间为准）；\n' +
-    '- room：教室（含楼栋 / 门牌，如「教A-201」「一教B203」），没有就填 ""；\n' +
+    '- room：上课教室（务必认真提取！含楼栋名与门牌号，如「教A-201」「一教B203」「博学楼301」「3教405」，网页里写「教室/上课地点/地点」或课程名下方/旁边紧跟的房间号都是教室；线上课填「线上」。页面上明确给了教室就绝不能留空，也不要把教室混进 name 或 weeks；页面确实完全没给教室时才填 ""；\n' +
+    '- teacher：任课教师姓名（重要字段，页面上出现的「教师：张三」「主讲：李四」「任课教师 王五」「张三（副教授）」以及课程名/教室前后的人名都要提取！支持 2–4 个汉字及复姓如「欧阳建国」，去掉「（教授）」「（讲师）」「教师：」这类标签，只留姓名如「张三」「李建国」「欧阳建国」；绝不把教师姓名混进 name 或 room；页面上确实完全没有教师时才填 ""）；\n' +
     '- weeks：上课周期的原文（如「1-16周」「1-8,10-16周」「单周」「双周」）；\n' +
     '- week_start / week_end：起止周（整数，如 1 和 16；单周 / 双周也给出覆盖的周范围）；week_parity：all（每周）/ odd（单周）/ even（双周）。\n' +
     '\n' +
@@ -1083,7 +1299,7 @@
     '- 没有识别到任何课程时输出 {"courses":[]}。\n' +
     '\n' +
     '只输出 JSON 对象，不要 Markdown 或解释：\n' +
-    '{"courses":[{"name":"高等数学","day":1,"start":"08:00","end":"09:40","room":"教A-201","weeks":"1-16周","week_start":1,"week_end":16,"week_parity":"all"}]}';
+    '{"courses":[{"name":"高等数学","day":1,"start":"08:00","end":"09:40","room":"教A-201","teacher":"张三","weeks":"1-16周","week_start":1,"week_end":16,"week_parity":"all"}]}';
   var COURSE_DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
   var COURSE_PERIOD_TIMES = [['08:00', '08:45'], ['08:55', '09:40'], ['10:00', '10:45'], ['10:55', '11:40'], ['14:00', '14:45'], ['14:55', '15:40'], ['16:00', '16:45'], ['16:55', '17:40'], ['19:00', '19:45'], ['19:55', '20:40'], ['20:50', '21:35'], ['21:40', '22:25']];
 
@@ -1136,7 +1352,9 @@
       if (pr) { sm = pr[0]; em = pr[1]; }
     }
     if (sm == null || em == null || em <= sm) return null;
-    var room = String(data.room || data.classroom || data.location || '').replace(/\s+/g, ' ').replace(/^[ ，,;；|]+|[ ，,;；|]+$/g, '').slice(0, 40);
+    var rawRoom = data.room != null ? data.room : (data.classroom != null ? data.classroom : (data.location != null ? data.location : (data['教室'] != null ? data['教室'] : (data['上课地点'] != null ? data['上课地点'] : data['地点']))));
+    if (Object.prototype.toString.call(rawRoom) === '[object Array]') rawRoom = rawRoom.join(' ');
+    var room = String(rawRoom || '').replace(/\s+/g, ' ').replace(/^[ ，,;；|]+|[ ，,;；|()（）]+$/g, '').slice(0, 40);
     var weeks = String(data.weeks || '').trim().slice(0, 40);
     var parity = String(data.week_parity || data.parity || '').trim().toLowerCase();
     if (['all', 'odd', 'even'].indexOf(parity) < 0) {
@@ -1153,18 +1371,28 @@
         if (isNaN(we) || we < ws) we = Math.max(ws, 16);
       }
     }
+    var rawTeacher = data.teacher != null ? data.teacher : (data.teacher_name != null ? data.teacher_name : (data.teacherName != null ? data.teacherName : (data['教师'] != null ? data['教师'] : (data['授课教师'] != null ? data['授课教师'] : (data['教师姓名'] != null ? data['教师姓名'] : data['老师'])))));
+    if (Object.prototype.toString.call(rawTeacher) === '[object Array]') rawTeacher = rawTeacher.join('、');
+    var teacher = String(rawTeacher || '').replace(/^(?:任课教师|主讲教师|教师|老师)\s*[:：]\s*/, '').replace(/\s+/g, ' ').replace(/^[ ，,;；|]+|[ ，,;；|]+$/g, '').slice(0, 24);
     if (!weeks) weeks = ws + '-' + we + '周' + (parity === 'odd' ? '（单周）' : parity === 'even' ? '（双周）' : '');
     var semId = data.semesterId != null ? String(data.semesterId) : (data.semester_id != null ? String(data.semester_id) : '');
-    return { semesterId: semId, name: name, day: day, start: clockText(sm), end: clockText(em), room: room, weeks: weeks, week_start: ws, week_end: we, week_parity: parity };
+    return { semesterId: semId, name: name, day: day, start: clockText(sm), end: clockText(em), room: room, teacher: teacher, weeks: weeks, week_start: ws, week_end: we, week_parity: parity };
   }
   function normalizeCourses(items, periodTimes) {
-    var out = [], seen = {};
+    var out = [], seen = {}, byKey = {};
     (items || []).forEach(function (it) {
       var c = normalizeCourse(it, periodTimes);
       if (!c) return;
       var key = [c.semesterId || '', c.name, c.day, c.start, c.end, c.weeks].join('|');
-      if (seen[key]) return;
+      if (seen[key]) {
+        // 同一节课重复导入时，若旧记录缺少教室则回填新抓到的教室（不覆盖已有教室）
+        var prevC = byKey[key];
+        if (prevC && !prevC.room && c.room) prevC.room = c.room;
+        if (prevC && !prevC.teacher && c.teacher) prevC.teacher = c.teacher;
+        return;
+      }
       seen[key] = true;
+      byKey[key] = c;
       out.push(c);
     });
     out.sort(function (a, b) {
@@ -1361,6 +1589,60 @@
     return out;
   }
 
+  // 按日期确定该天属于哪个学期（不受「当前切换到哪个学期」影响）：
+  // 日期在某学期有效周次内（至少 16 周，或课程最大结课周）即视为学期仍在；多学期重叠时取开学日期更晚的那个
+  function semesterContextForDate(day) {
+    var d = day instanceof Date ? new Date(day.getFullYear(), day.getMonth(), day.getDate()) : parseDateOnly(day);
+    if (!d) return { semId: '', courses: [], startDate: '' };
+    var store = loadSemesters(), all = loadCourses();
+    var best = null, bestStartMs = -1;
+    store.list.forEach(function (s) {
+      var st = parseDateOnly(s.startDate);
+      if (!st || st.getTime() > d.getTime()) return;
+      var wn = semesterWeekNo(s.startDate, d);
+      if (wn < 1) return;
+      var maxW = 16, sc = [];
+      all.forEach(function (c) {
+        if (c && String(c.semesterId || '') === String(s.id)) {
+          sc.push(c);
+          var we = parseInt(c.week_end, 10) || 16;
+          if (we > maxW) maxW = we;
+        }
+      });
+      if (wn > maxW) return;
+      if (st.getTime() >= bestStartMs) {
+        best = { semId: String(s.id), courses: sc, startDate: s.startDate };
+        bestStartMs = st.getTime();
+      }
+    });
+    return best || { semId: '', courses: [], startDate: '' };
+  }
+  // 日历 / 首页 / 时间轴统一入口：按每一天的日期展开对应学期课程
+  function courseOccBySemesterDate(startDay, endDay) {
+    var out = {};
+    if (!startDay || !endDay) return out;
+    var day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate());
+    var end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate());
+    if (end.getTime() < day.getTime()) return out;
+    var buckets = [], bySem = {};
+    while (day.getTime() <= end.getTime()) {
+      var ctx = semesterContextForDate(day);
+      var b = bySem[ctx.semId];
+      if (!b) { b = { ctx: ctx, days: [] }; bySem[ctx.semId] = b; buckets.push(b); }
+      b.days.push(new Date(day.getTime()));
+      day = addDays(day, 1);
+    }
+    buckets.forEach(function (b) {
+      if (!b.ctx.courses.length) return;
+      b.days.forEach(function (d) {
+        var m = courseOccurrencesByDate(b.ctx.courses, b.ctx.startDate, d, d);
+        var k = dateKey(d);
+        if (m[k] && m[k].length) out[k] = m[k];
+      });
+    });
+    return out;
+  }
+
   function coursesForWeek(courses, weekNo) {
     return (courses || []).filter(function (c) { return c && courseInWeek(c, weekNo); }).slice().sort(function (a, b) {
       if (a.day !== b.day) return a.day - b.day;
@@ -1372,6 +1654,8 @@
 
   function looksLikeCourseRoom(t) {
     var s = String(t || '').trim(); if (!s || s.length > 24) return false;
+    if (/^(线上|网课|在线教学|线上教学|腾讯会议|操场|运动场|体育场)$/.test(s)) return true;
+    if (/^\d{3}$/.test(s)) return true;
     if (/教室|教学楼|实验楼|机房|实验室|报告厅|体育馆|校区|讲堂/.test(s)) return true;
     if (/[教楼馆室]/.test(s) && /\d/.test(s)) return true;
     if (/[\u4e00-\u9fff]?[A-Za-z]\s*[-－]\s*\d{1,4}$/.test(s)) return true;
@@ -1389,17 +1673,22 @@
     var source = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
     var colDays = {}, colCount = 0, lines = [];
     source.split(/[\n；;]+/).forEach(function (rawLine) {
+      if (!rawLine.trim()) return;
       var cells = rawLine.split(/[|｜]/).map(function (c) { return c.replace(/\s+/g, ' ').trim(); });
-      if (cells.length >= 2 && !/\d{1,2}\s*[:：]\s*\d{2}/.test(rawLine)) {
-        var mapped = {}, cnt = 0;
-        cells.forEach(function (cell, idx) {
-          var cm = /(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(cell);
-          if (cm && cell.length <= 10) { mapped[idx] = '一二三四五六日天'.indexOf(cm[1]) + 1; cnt++; }
-        });
-        var firstIsWeekday = /(?:周|星期|礼拜)\s*[一二三四五六日天]/.test(cells[0] || '');
-        if (cnt >= 2 || (cnt >= 1 && !firstIsWeekday)) { colDays = mapped; colCount = cnt; return; }
+      // 去掉由「… |」结尾产生的末尾空单元格，保留中间空列以维持星期索引对齐
+      while (cells.length > 1 && cells[cells.length - 1] === '' && /[|｜]\s*$/.test(rawLine)) cells.pop();
+      var mapped = {}, cnt = 0;
+      cells.forEach(function (cell, idx) {
+        var cm = /^(?:周|星期|礼拜)\s*([一二三四五六日天])$/.exec(cell);
+        if (cm) { mapped[idx] = '一二三四五六日天'.indexOf(cm[1]) + 1; cnt++; }
+      });
+      // 真正的星期表头行（≥2 个纯「周一/星期X」表头，或首格就是星期且无时刻）：记录列→星期映射
+      if (cnt >= 2 || (cnt >= 1 && !/\d{1,2}\s*[:：]\s*\d{2}/.test(rawLine) && cells.length <= cnt + 1 && /^(节次|时间|第\d+节)?$/.test(cells[0] || ''))) {
+        colDays = mapped; colCount = cnt;
+        return;
       }
-      if (colCount && cells.length >= 2 && !/(?:周|星期|礼拜)\s*[一二三四五六日天]/.test(rawLine)) {
+      // 已识别表头后的数据行：按列索引映射到对应星期（纯「第1-2节」无时刻的行也必须走这里！）
+      if (colCount && cells.length >= 2) {
         var first = cells[0];
         Object.keys(colDays).forEach(function (idx) {
           var i = parseInt(idx, 10);
@@ -1412,6 +1701,8 @@
     var out = [];
     lines.forEach(function (rawLine) {
       var line = rawLine.replace(/[ \t\u3000]+/g, ' ').trim();
+      line = line.replace(/([\u4e00-\u9fff]{2,4})\s*[（(]\s*(?:教授|副教授|讲师|助教|博士|硕士|高级讲师)\s*[）)]/g, '$1');
+      line = line.replace(/[（(]\s*(?:教授|副教授|讲师|助教|博士|硕士)\s*[）)]/g, ' ');
       if (line.length < 4) return;
       var dm = /(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(line); if (!dm) return;
       var day = '一二三四五六日天'.indexOf(dm[1]) + 1;
@@ -1423,29 +1714,94 @@
         if (pm) { var pr = periodRange(pm[2] ? [pm[1], pm[2]] : [pm[1]], periodTimes); if (pr) { sm = pr[0]; em = pr[1]; used.push(pm[0]); } }
       }
       if (sm == null || em == null || em <= sm) return;
+      // 先整块移除带括号的周次（如「（1-16周）」「(1-8,10-16周)」），避免留下半个括号
+      var wm = /[（(]\s*(\d{1,2})\s*[-–—~～至]\s*(\d{1,2})\s*周[^（）()]*[）)]/.exec(line) || /(\d{1,2})\s*[-–—~～至]\s*(\d{1,2})\s*周/.exec(line);
+      var w1 = null;
       var weeks = '', parity = 'all', ws = 1, we = 16;
-      var wm = /(\d{1,2})\s*[-–—~～至]\s*(\d{1,2})\s*周/.exec(line), w1 = null;
-      if (wm) { ws = Math.min(parseInt(wm[1], 10), parseInt(wm[2], 10)); we = Math.max(parseInt(wm[1], 10), parseInt(wm[2], 10)); weeks = wm[0]; used.push(wm[0]); }
-      else { w1 = /(?:第\s*)?(\d{1,2})\s*周/.exec(line); if (w1) { ws = we = parseInt(w1[1], 10); weeks = w1[0]; used.push(w1[0]); } }
-      var tail = wm ? line.slice(wm.index + wm[0].length, wm.index + wm[0].length + 10) : line;
+      if (wm) {
+        ws = Math.min(parseInt(wm[1], 10), parseInt(wm[2], 10)); we = Math.max(parseInt(wm[1], 10), parseInt(wm[2], 10));
+        weeks = wm[0].replace(/^[（(]|[）)]$/g, '');
+        used.push(wm[0]);
+      } else {
+        w1 = /[（(]\s*(?:第\s*)?(\d{1,2})\s*周[^（）()]*[）)]/.exec(line) || /(?:第\s*)?(\d{1,2})\s*周/.exec(line);
+        if (w1) { ws = we = parseInt(w1[1], 10); weeks = w1[0].replace(/^[（(]|[）)]$/g, ''); used.push(w1[0]); }
+      }
+      var afterWeeks = wm ? line.slice(wm.index + wm[0].length, wm.index + wm[0].length + 12) : line;
       var head = line.slice(0, dm.index);
-      var oddHit = (/单/.test(tail) && !/双/.test(tail)) || /单周/.test(head);
-      var evenHit = (/双/.test(tail) && !/单/.test(tail)) || /双周/.test(head);
+      var oddHit = (/单/.test(afterWeeks) && !/双/.test(afterWeeks)) || /单周/.test(head);
+      var evenHit = (/双/.test(afterWeeks) && !/单/.test(afterWeeks)) || /双周/.test(head);
       if (oddHit && !evenHit) { parity = 'odd'; weeks = weeks.indexOf('单') >= 0 ? weeks : (weeks ? weeks + '（单周）' : '单周'); }
       else if (evenHit && !oddHit) { parity = 'even'; weeks = weeks.indexOf('双') >= 0 ? weeks : (weeks ? weeks + '（双周）' : '双周'); }
       var rest = line;
       used.forEach(function (p) { if (p) rest = rest.replace(p, ' '); });
-      rest = rest.replace(/(?:周|星期|礼拜)\s*[一二三四五六日天]/g, ' ').replace(/[（(]?\s*(?:单周|双周)\s*[）)]?/g, ' ');
-      rest = rest.replace(/[ \t\u3000]+/g, ' ').trim();
-      var tokens = rest.split(/[|｜\t ]+/).map(function (t2) { return t2.replace(/^[ ，,;；|·.、\-–—]+|[ ，,;；|·.、\-–—]+$/g, ''); }).filter(function (t2) { return t2; });
-      var room = '', name = '';
-      tokens.forEach(function (tok) { var clean = tok.replace(/^(?:教室|上课地点|地点|室)[:：]?\s*/, '').trim(); if (!room && clean && looksLikeCourseRoom(clean)) room = clean.slice(0, 40); });
-      tokens.forEach(function (tok) { if (name || tok === room) return; if (looksLikeCourseName(tok)) name = tok.slice(0, 40); });
+      rest = rest.replace(/(?:周|星期|礼拜)\s*[一二三四五六日天]/g, ' ').replace(/[（(]?\s*(?:单周|双周|单|双)\s*[）)]?/g, function (m0) { return m0.replace(/单|双/g, '') || ' '; });
+      rest = rest.replace(/[（(]\s*[）)]/g, ' ').replace(/[ \t\u3000]+/g, ' ').trim();
+      var rawTokens = rest.split(/[|｜\t /]+/).map(function (t2) {
+        return t2.replace(/^(?:教室|上课地点|地点)[:：]?/, '').replace(/^[ ，,;；|·.、\-–—()（）]+|[ ，,;；|·.、\-–—()（）]+$/g, '');
+      }).filter(function (t2) { return t2 && t2 !== '室'; });
+      // 课名与教室连在一起没空格时（如「高等数学教A-201」「大学英语B203」），逐 token 拆成课名与教室两个片段
+      var tokens = [];
+      rawTokens.forEach(function (tok) {
+        var gm = /^([\u4e00-\u9fff]{2,}?)(?:教室[:：])?([A-Za-z]*教[A-Za-z]{0,2}[-－]?\d{2,4}(?:[-－][A-Za-z0-9]{1,4})?|[A-Za-z]{1,3}\d{3,4})$/.exec(tok);
+        if (gm && !/教学|楼|馆|校区/.test(gm[1]) && looksLikeCourseName(gm[1]) && looksLikeCourseRoom(gm[2])) {
+          tokens.push(gm[1], gm[2]);
+        } else {
+          tokens.push(tok);
+        }
+      });
+      var room = '', name = '', nameIdx = -1;
+      tokens.forEach(function (tok) {
+        var clean = tok.replace(/^(?:教室|上课地点|地点)[:：]?/, '').trim();
+        if (!room && clean && looksLikeCourseRoom(clean)) room = clean.slice(0, 40);
+      });
+      // 课名优先选「最像课程名」的 token：避免把教师姓名（紧跟在课程后的人名）或纯位置词当课名
+      for (var ni = 0; ni < tokens.length; ni++) {
+        var tname = tokens[ni];
+        if (tname === room || looksLikeCourseRoom(tname)) continue;
+        if (!looksLikeCourseName(tname)) continue;
+        if (/^(?:[张王李赵刘陈杨黄周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭]{1}[一-龥]{1,2})$/.test(tname) && name) continue;
+        name = tname; nameIdx = ni; break;
+      }
       if (!name) return;
-      out.push({ name: name, day: day, start: clockText(sm), end: clockText(em), room: room, weeks: weeks || (ws + '-' + we + '周'), week_start: ws, week_end: we, week_parity: parity });
+      name = name.replace(/[（(【\[]+$/, '').trim();
+      if (name.length < 2) return;
+      var teacher = '';
+      var tLabel = /(?:任课教师|授课教师|教师|主讲教师|主讲|老师)\s*[:：]\s*([\u4e00-\u9fff](?:\s?[\u4e00-\u9fff]){1,3})/.exec(line) ||
+        /(?:任课教师|授课教师|教师|主讲教师|主讲)\s+([\u4e00-\u9fff]{2,4})(?=[\s，,;；|]|$)/.exec(line);
+      if (tLabel) {
+        teacher = tLabel[1].replace(/\s+/g, '');
+        if (!/^[\u4e00-\u9fff]{2,4}$/.test(teacher)) teacher = '';
+      }
+      if (!teacher) {
+        // 先去掉「老师/教授/讲师」后缀得到纯姓名候选；同时把相邻单字（如「李」「明」）合并考虑
+        var candList = [];
+        for (var ci2 = 0; ci2 < tokens.length; ci2++) {
+          var tk = tokens[ci2];
+          if (tk === name || tk === room || looksLikeCourseRoom(tk)) continue;
+          if (looksLikeCourseRoom(tk)) continue;
+          if (ci2 === nameIdx && tk === name) continue;
+          // 仅接受与 name 不同的剩余 token；跳过课程名、教室、纯职称词与非姓名教学词
+          var bare = tk.replace(/(?:教授|副教授|讲师|助教)$/, '');
+          if (!bare) continue;
+          candList.push({ text: bare, orig: tk, single: bare.length === 1 && /^[\u4e00-\u9fff]$/.test(bare) });
+        }
+        var notNameRe = /^(?:实验|上机|习题|辅导|讨论|必修|选修|限选|任选|学分|学时|考查|考试|讲课|授课|班级|本科|研究生|教授|副教授|讲师|助教|单周|双周|周次|地点|教室|课程|教师|老师)$/;
+        for (var k2 = 0; k2 < candList.length; k2++) {
+          var item = candList[k2], pick = item.text;
+          if (item.single && k2 + 1 < candList.length && candList[k2 + 1].single) pick = item.text + candList[k2 + 1].text;
+          if (notNameRe.test(pick) || pick === name) continue;
+          if (!/^[\u4e00-\u9fff]{2,4}$/.test(pick)) continue;
+          // 避开明显以课程/学科字结尾的词（如「口语」「听力」「实验」等可能是被拆碎的课程名片段）
+          if (/[周节班课]$/.test(pick)) continue;
+          teacher = pick;
+          break;
+        }
+      }
+      out.push({ name: name, day: day, start: clockText(sm), end: clockText(em), room: room, teacher: teacher.slice(0, 24), weeks: weeks || (ws + '-' + we + '周'), week_start: ws, week_end: we, week_parity: parity });
     });
     return normalizeCourses(out, periodTimes);
   }
+
   function parseCourseList(payload, periodTimes) {
     var data = payload;
     if (data && typeof data === 'object' && !(data instanceof Array)) {
@@ -1505,7 +1861,7 @@
           }
         }
       } catch (e) {}
-      s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<br\s*\/?>/gi, ' ').replace(/<\/(td|th)>/gi, ' | ').replace(/<[^>]+>/g, ' ');
+      s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<br\s*\/?>/gi, ' ').replace(/<\/(td|th)>/gi, ' | ').replace(/<\/tr>/gi, '\n').replace(/<\/div>|<\/p>/gi, ' ').replace(/<[^>]+>/g, ' ');
     }
     return s.replace(/[ \t\u3000]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
   }
@@ -1683,7 +2039,7 @@
         var periodLabel = span === 1 ? ('第' + (first + 1) + '节') : ('第' + (first + 1) + '-' + (last + 1) + '节');
         var info = periodLabel + ' · ' + c.name + ' · ' + c.start + '–' + c.end + (c.room ? ' · ' + c.room : '') + (c.weeks ? ' · ' + c.weeks : '') + (past ? ' · 已上' : '');
         blocks += '<div class="cg-block tone-' + tone + (past ? ' is-past' : '') + '" style="top:calc(var(--cg-row) * ' + first + ' + 2px);height:calc(var(--cg-row) * ' + span + ' - 4px)" data-period-start="' + (first + 1) + '" data-period-end="' + (last + 1) + '" title="' + esc(info) + '">' +
-          '<strong>' + esc(c.name) + '</strong>' + (c.room ? '<span class="cg-room">' + esc(c.room) + '</span>' : '') +
+          '<strong>' + esc(c.name) + '</strong>' + (c.room ? '<span class="cg-room">' + esc(c.room) + '</span>' : '') + (c.teacher ? '<span class="cg-teacher">' + esc(c.teacher) + '</span>' : '') +
           (c.weeks ? '<span class="cg-weeks">' + esc(c.weeks) + '</span>' : '') + '<span class="cg-time-tag">' + esc(c.start) + '–' + esc(c.end) + '</span></div>';
       });
       cols += '<div class="cg-col' + (todayIdx === day - 1 ? ' is-today' : '') + '" data-day="' + day + '">' + slots + blocks + '</div>';
@@ -1693,7 +2049,7 @@
       var dtag = '';
       if (weekDays && weekDays[d]) dtag = '<small class="cg-date">' + (weekDays[d].getMonth() + 1) + '/' + weekDays[d].getDate() + '</small>';
       var isToday = todayIdx === d;
-      heads += '<div class="cg-head' + (isToday ? ' is-today' : '') + '">' + COURSE_DAY_LABELS[d] + (isToday ? '<span class="cg-today-tag">今天</span>' : '') + dtag + '</div>';
+      heads += '<div class="cg-head' + (isToday ? ' is-today' : '') + '"><span class="cg-day-top"><span class="cg-day-label">' + COURSE_DAY_LABELS[d] + '</span>' + (isToday ? '<span class="cg-today-tag">今天</span>' : '') + '</span>' + dtag + '</div>';
     }
     for (var pidx = 0; pidx < rowCount; pidx++) {
       var sTxt = clockText(periods[pidx][0]), eTxt = clockText(periods[pidx][1]);
@@ -1701,8 +2057,43 @@
         '<b class="cg-period-no">第' + (pidx + 1) + '节</b>' +
         '<span class="cg-period-clock">' + sTxt + '</span><span class="cg-period-clock">' + eTxt + '</span></div>';
     }
-    return '<div class="cg-wrap"><div class="cg" role="img" aria-label="课程总览：横轴星期，竖轴节次（按上课时间设置）">' +
-      '<div class="cg-headrow"><div class="cg-corner">节次</div>' + heads + '</div>' +
+    var wkNum = parseInt(state.courseViewWeek, 10) || 0;
+    var ctrlOn = wkNum > 0;
+    var maxWk = parseInt(state.courseMaxWeek, 10) || wkNum;
+    var cornerHtml = ctrlOn
+      ? '<div class="cg-corner has-week">' +
+        '<button class="cg-wk-arrow" type="button" data-action="course-week-prev" aria-label="上一周"' + (wkNum <= 1 ? ' disabled' : '') + '>‹</button>' +
+        '<button class="cg-week-num" type="button" data-action="course-week-num" title="双击回到本周" aria-label="第 ' + wkNum + ' 周，双击回到本周"><b>' + wkNum + '</b><small>周</small></button></div>'
+      : '<div class="cg-corner">节次</div>';
+    var nextHtml = ctrlOn
+      ? '<div class="cg-axis-side"><button class="cg-wk-arrow" type="button" data-action="course-week-next" aria-label="下一周"' + (wkNum >= maxWk ? ' disabled' : '') + '>›</button></div>'
+      : '';
+    // 自适应行高：估算「课名 + 教室 + 老师」自然换行后的所需高度，按块跨越节数分摊行高，绝不用省略号截断
+    function estUnits(str) {
+      var n = 0, s2 = String(str || '');
+      for (var ci = 0; ci < s2.length; ci++) n += s2.charCodeAt(ci) > 255 ? 1 : 0.56;
+      return n;
+    }
+    var cgRow = 60;
+    courses.forEach(function (c) {
+      var cs2 = minuteOf(c.start), ce2 = minuteOf(c.end);
+      if (cs2 == null || ce2 == null || ce2 <= cs2) return;
+      var f0 = -1, l0 = -1;
+      for (var pi2 = 0; pi2 < rowCount; pi2++) {
+        if (periods[pi2][0] < ce2 && periods[pi2][1] > cs2) { if (f0 < 0) f0 = pi2; l0 = pi2; }
+      }
+      if (f0 < 0) return;
+      var sp = l0 - f0 + 1;
+      // 72px 宽列（内宽约 60px）：课名约 4.6 字/行，教室与老师约 6 字/行
+      var lName = Math.ceil(estUnits(c.name) / 4.6), lRoom = c.room ? Math.ceil(estUnits(c.room) / 6.0) : 0, lTea = c.teacher ? Math.ceil(estUnits(c.teacher) / 6.0) : 0;
+      var needPx = lName * 13.5 + (lRoom + lTea) * 12 + (lRoom || lTea ? 4 : 0) + 12;
+      var rowNeed = Math.ceil((needPx + 4) / sp);
+      if (rowNeed > cgRow) cgRow = rowNeed;
+    });
+    cgRow = Math.max(60, Math.min(140, cgRow));
+    var clsMod = ctrlOn ? ' has-wk-ctrl' : '';
+    return '<div class="cg-wrap"><div class="cg' + clsMod + '" style="--cg-row:' + cgRow + 'px" role="group" aria-label="课程表：横轴星期，竖轴节次">' +
+      '<div class="cg-headrow' + clsMod + '">' + cornerHtml + heads + nextHtml + '</div>' +
       '<div class="cg-body"><div class="cg-times" aria-hidden="true">' + times + '</div><div class="cg-cols">' + cols + '</div></div>' +
       '</div></div>';
   }
@@ -1734,7 +2125,7 @@
     if (prev && prev.courses && prev.courses.length) {
       html += '<div class="course-preview"><div class="sec-head"><h2>待导入的课程</h2><small>' + prev.courses.length + ' 节</small></div>' +
         prev.courses.map(function (c) {
-          return '<div class="course-row"><span class="course-day">' + COURSE_DAY_LABELS[c.day - 1] + '</span><span class="course-time">' + esc(c.start) + '–' + esc(c.end) + '</span><strong class="course-name">' + esc(c.name) + '</strong><span class="course-room">' + esc(c.room || '教室未注明') + '</span></div>';
+          return '<div class="course-row"><span class="course-day">' + COURSE_DAY_LABELS[c.day - 1] + '</span><span class="course-time">' + esc(c.start) + '–' + esc(c.end) + '</span><strong class="course-name">' + esc(c.name) + '</strong><span class="course-room">' + esc(c.room || '教室未注明') + (c.teacher ? '<br>' + esc(c.teacher) : '') + '</span></div>';
         }).join('') +
         '<div class="field"><label for="course-import-sem">导入到学期</label><select id="course-import-sem">' +
         semesterOptionsHtml(loadSemesters(), sem.id) + '</select></div>' +
@@ -1766,12 +2157,9 @@
       if (pi === 0 && which === 'start') sec.start = sec.periods[pi].start;
     });
   }
-  function renderTimetableSettings() {
+  function timetableBodyHtml(inModal) {
     var d = state.timetableDraft || loadTimetable();
-    var html = '<div id="ttSettings">';
-    html += '<div class="course-head tt-head"><div class="course-head-row"><h1>时间表设置</h1>' +
-      '<button class="btn small" type="button" data-action="timetable-back">返回课程表</button></div>' +
-      '<div class="course-weekline">设置每节课上下课时间；抓取或解析只写「第 N 节」的课表时按这份时间表换算</div></div>';
+    var html = '';
     if (state.timetableErrors && state.timetableErrors.length) {
       html += '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
         state.timetableErrors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
@@ -1801,21 +2189,23 @@
       });
       html += '</div>';
     });
-    html += '<div class="btn-row tt-actions"><button class="btn primary" type="button" data-action="timetable-save">保存时间表</button>' +
-      '<button class="btn" type="button" data-action="timetable-back">取消</button></div>';
+    html += '<div class="btn-row tt-actions"><button class="btn primary block" type="button" data-action="timetable-save">保存时间表</button>' +
+      (inModal ? '' : '<button class="btn" type="button" data-action="timetable-back">取消</button>') + '</div>';
+    return html;
+  }
+  function renderTimetableSettings() {
+    var html = '<div id="ttSettings">';
+    html += '<div class="course-head tt-head"><div class="course-head-row"><h1>时间表设置</h1>' +
+      '<button class="btn small" type="button" data-action="timetable-back">返回课程表</button></div>' +
+      '<div class="course-weekline">设置每节课上下课时间；抓取或解析只写「第 N 节」的课表时按这份时间表换算</div></div>';
+    html += timetableBodyHtml(false);
     html += '</div>';
     return html;
   }
-
-  function openSemesterModal(confirmDelete) {
+  // 学期管理正文（切换 / 新建 / 编辑 / 删除），供独立弹窗与综合设置弹窗共用
+  function semesterBodyHtml() {
     var store = loadSemesters(), sem = currentSemester();
-    if (confirmDelete) {
-      var cnt = semesterCourses(sem.id).length;
-      openModal('<h3>删除学期「' + esc(sem.name) + '」？</h3><div class="sheet-sub">将同时删除该学期名下的 ' + cnt + ' 节课程，不可撤销；若删除后没有学期会自动创建一个「当前学期」。</div><div class="btn-row"><button class="btn danger" type="button" data-action="confirm-semester-delete">确认删除</button><button class="btn" type="button" data-action="semester-delete-cancel">取消</button></div>');
-      return;
-    }
-    var html = '<div class="sheet-head"><h3>学期管理</h3><button class="sheet-close" type="button" data-action="close-modal">关闭</button></div>';
-    html += '<form id="semester-switch-form" class="form-stack sem-block">' +
+    var html = '<form id="semester-switch-form" class="form-stack sem-block">' +
       '<div class="field"><label for="semester-select">切换学期</label><select id="semester-select">' + semesterOptionsHtml(store, sem.id) + '</select></div>' +
       '<button class="btn" type="submit">切换到所选学期</button></form>';
     html += '<form id="semester-new-form" class="form-stack sem-block">' +
@@ -1829,6 +2219,48 @@
       '<div class="field"><label for="sem-edit-start">第一周周一</label><input id="sem-edit-start" type="date" value="' + esc(String(sem.startDate || '').slice(0, 10)) + '"></div>' +
       '<button class="btn" type="submit">保存修改</button></form>';
     html += '<div class="sem-block sem-danger"><button class="btn small danger" type="button" data-action="semester-delete">删除当前学期</button></div>';
+    return html;
+  }
+  // 课程页三线「设置」直接打开综合弹窗：上面上课时间、下面学期管理，不再经过二选一选择弹窗
+  function renderCourseSettingsModal() {
+    if (!state.timetableDraft) state.timetableDraft = loadTimetable();
+    var html = '<h3>课程设置</h3>' +
+      '<div class="cs-sec-title">上课时间</div>' +
+      '<div id="ttSettings">' + timetableBodyHtml(true) + '</div>' +
+      '<div class="cs-sec-title cs-sem-title">学期管理</div>' +
+      semesterBodyHtml() +
+      '<div class="btn-row cs-close-row"><button class="btn block" type="button" data-action="close-modal">关闭</button></div>';
+    openModal(html);
+  }
+  function openCourseSettingsModal() {
+    state.courseSettingsModalOpen = true;
+    state.courseTimetableOpen = false;
+    state.timetableDraft = loadTimetable();
+    state.timetableErrors = [];
+    renderCourseSettingsModal();
+  }
+  // 在综合设置弹窗内刷新：保持弹窗内滚动位置，同时更新底层课程页
+  function refreshCourseSettingsView() {
+    if (state.courseSettingsModalOpen) {
+      var sh = document.querySelector('.sheet'), y = sh ? (sh.scrollTop || 0) : 0;
+      renderCourseSettingsModal();
+      var sh2 = document.querySelector('.sheet');
+      if (sh2) sh2.scrollTop = y;
+      render();
+    } else {
+      renderKeepScroll();
+    }
+  }
+
+  function openSemesterModal(confirmDelete) {
+    var store = loadSemesters(), sem = currentSemester();
+    if (confirmDelete) {
+      var cnt = semesterCourses(sem.id).length;
+      openModal('<h3>删除学期「' + esc(sem.name) + '」？</h3><div class="sheet-sub">将同时删除该学期名下的 ' + cnt + ' 节课程，不可撤销；若删除后没有学期会自动创建一个「当前学期」。</div><div class="btn-row"><button class="btn danger" type="button" data-action="confirm-semester-delete">确认删除</button><button class="btn" type="button" data-action="semester-delete-cancel">取消</button></div>');
+      return;
+    }
+    var html = '<div class="sheet-head"><h3>学期管理</h3><button class="sheet-close" type="button" data-action="close-modal">关闭</button></div>';
+    html += semesterBodyHtml();
     openModal(html);
   }
   function renderCourses() {
@@ -1845,21 +2277,16 @@
     var selectedCourses = coursesForWeek(all, selectedWeek);
     var currentCount = coursesForWeek(all, currentWeek).length;
     var range = weekDays.length ? (weekDays[0].getMonth() + 1) + '/' + weekDays[0].getDate() + '–' + (weekDays[6].getMonth() + 1) + '/' + weekDays[6].getDate() : '';
-    var html = '<div class="course-head course-head-slim">' +
-      '<span class="course-weekname">' + esc(sem.name) + '</span><span class="course-weekdot">·</span>' +
-      '<span class="course-weekno">第 ' + selectedWeek + ' 周</span>' +
-      (range ? '<span class="course-weekdot">·</span><span class="course-weekrange">' + range + '</span>' : '') +
-      (selectedWeek === currentWeek ? '<span class="course-now-tag">本周</span>' : '') +
-      '<button class="btn small course-settings-btn" type="button" data-action="course-settings">设置</button></div>';
-    var opts = '';
-    for (var w = 1; w <= weekMax; w++) opts += '<option value="' + w + '"' + (w === selectedWeek ? ' selected' : '') + '>第 ' + w + ' 周</option>';
-    html += '<div class="course-weekbar">' +
-      '<button class="btn small wk-step" type="button" data-action="course-week-prev" aria-label="上一周"' + (selectedWeek <= 1 ? ' disabled' : '') + '>‹</button>' +
-      '<select id="course-week-select" class="course-week-select" aria-label="选择周次">' + opts + '</select>' +
-      '<button class="btn small wk-step" type="button" data-action="course-week-next" aria-label="下一周"' + (selectedWeek >= weekMax ? ' disabled' : '') + '>›</button>' +
-      (selectedWeek !== currentWeek ? '<button class="btn small wk-today" type="button" data-action="course-week-today">回到本周</button>' : '') +
+    // 顶栏只保留一行：三线设置图标在学期名前；换周箭头放到课表横轴两端，周数替换左上角「节次」，双击周数回到本周
+    var html = '<div class="course-top-bar">' +
+      '<button class="course-menu-btn" type="button" data-action="course-settings" aria-label="课程设置" title="课程设置">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4.5 7h15M4.5 12h15M4.5 17h15"/></svg>' +
+      '</button>' +
+      '<span class="course-weekname" title="' + esc(sem.name) + '">' + esc(sem.name) + '</span>' +
       '</div>';
-    html += '</div>';
+    state.courseViewWeek = selectedWeek;
+    state.courseCurWeek = currentWeek;
+    state.courseMaxWeek = weekMax;
     html += courseGridHtml(selectedCourses, weekDays, '', now, timetablePeriods(loadTimetable()));
     return html;
   }
@@ -1872,18 +2299,18 @@
     state.courseInputLabel = '登录后的课表页';
     state.courseBusy = '正在用 AI 识别当前页课程…';
     state.coursePreview = null;
-    render();
+    if (state.courseModalOpen) renderCourseFetchModal(); else render();
     extractCoursesFromText(src).then(function (res) {
       state.courseBusy = '';
       if (res.courses && res.courses.length) {
         state.coursePreview = res;
         toast(res.message || '已从课表页识别到课程，请核对后导入。', 'info');
       } else toast(res.message || '没有从当前页识别到课程。', 'warning');
-      render();
+      if (state.courseModalOpen) renderCourseFetchModal(); else render();
     }).catch(function () {
       state.courseBusy = '';
       toast('识别当前页课程失败，请稍后重试。', 'warning');
-      render();
+      if (state.courseModalOpen) renderCourseFetchModal(); else render();
     });
   };
   window.__nativeHttpResult = function (id, payload) {
@@ -1945,7 +2372,7 @@
   function aiChat(system, user, maxTokens) {
     var s = getSettings();
     if (!deepseekEnabled()) return Promise.reject('missing_key');
-    var url = s.base + '/chat/completions';
+    var url = chatCompletionsUrl(s.base);
     function attempt(useFormat) {
       var body = { model: s.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: 0.2, max_tokens: maxTokens };
       if (useFormat) body.response_format = { type: 'json_object' };
@@ -2256,6 +2683,11 @@
     var now = nowDT();
     var src = String(text == null ? '' : text).trim();
     if (src.length < 2) return Promise.resolve({ ok: false, mode: 'rule', message: '内容太短，请至少写 2 个字。' });
+    // 周期任务（日期范围 + 每周/每天等）优先用本地日历规则精确展开，日期与星期绝不交给模型估算
+    var recur = ruleParseRecurringTasks(src, now);
+    if (recur) {
+      return Promise.resolve({ ok: true, mode: 'rule', recurring: true, drafts: recur.drafts, draft: recur.drafts[0], recurInfo: recur, message: '' });
+    }
     if (!deepseekEnabled()) {
       var rd = ruleParseTasksText(src, now);
       return Promise.resolve({ ok: true, mode: 'rule', drafts: rd, draft: rd[0], fallbackReason: 'missing_key', message: '未配置 DeepSeek Key，已用本地规则解析，请核对。' });
@@ -2412,8 +2844,8 @@
     var model = String(elModel && elModel.value ? elModel.value : '').trim() || saved.model;
     var timeoutSec = Number(elTimeout && elTimeout.value) || (saved.timeoutMs / 1000);
     var timeoutMs = Math.min(Math.max(8000, Math.min(60000, timeoutSec * 1000)), 20000);
-    if (!key) return Promise.resolve({ ok: false, message: '未配置 DeepSeek Key，当前为本地规则模式。' });
-    return postJson(base + '/chat/completions',
+    if (!key) return Promise.resolve({ ok: false, message: '未配置 API Key，当前为本地规则模式（默认支持 DeepSeek，填入 Key 即可启用）。' });
+    return postJson(chatCompletionsUrl(base),
       { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json; charset=utf-8' },
       { model: model, messages: [{ role: 'user', content: '请只输出 JSON：{"ok":true}' }], max_tokens: 24, temperature: 0 },
       timeoutMs
@@ -2530,7 +2962,7 @@
   // 阻塞式提醒弹窗：必须点「知道了」才消失，期间其他位置一律不可点击
 
 
-  function closeModal() { modalHost.innerHTML = ''; }
+  function closeModal() { modalHost.innerHTML = ''; state.addModalOpen = false; state.courseModalOpen = false; state.conflictFlow = null; state.pendingAxisWindow = null; state.courseSettingsModalOpen = false; }
 
   // ------------------------------------------------------------------ 片段渲染
   function optionList(options, selected, labels) {
@@ -2643,9 +3075,9 @@
         '<input id="tf-end' + sfx + '" data-draft="end' + sfx + '" type="time" value="' + esc(endVal) + '"></div>' +
         '</div>';
     });
-      '<div id="task-form-error"></div>' +
+    html += '<div id="task-form-error"></div>' +
       '<div class="btn-row"><button class="btn primary" type="submit">' + (multiple ? '保存全部（' + list.length + ' 条）' : '保存任务') + '</button>' +
-      '<button class="btn" type="button" data-action="task-form-clear">收起并清空</button></div></form>';
+      '<button class="btn" type="button" data-action="task-form-clear">清空重填</button></div></form>';
     return html;
   }
 
@@ -2655,8 +3087,10 @@
     var now = new Date();
     var defDl = addDays(now, 1);
     var busy = state.busy === 'breakdown';
-    var html = '<details class="more-opts bd-wrap"' + (bd || busy ? ' open' : '') + '><summary>更多：AI 拆解大任务</summary>' +
-      '<form id="bd-form" class="form-stack" novalidate>' +
+    var show = !!(state.bdOpen || bd || busy);
+    var html = '<div class="bd-wrap modal-bd"><button class="btn small block bd-toggle" type="button" data-action="toggle-bd">' + (show ? '收起 AI 拆解大任务' : '更多：AI 拆解大任务') + '</button>';
+    if (show) {
+      html += '<form id="bd-form" class="form-stack bd-form-card" novalidate>' +
       '<div class="field"><label for="bd-goal">大任务</label><input id="bd-goal" type="text" maxlength="60" placeholder="例如：复习高数第三章" value="' + esc(f.goal || '') + '"></div>' +
       '<div class="field-row">' +
       '<div class="field"><label for="bd-subject">科目</label><select id="bd-subject">' + optionList(SUBJECTS, f.subject || SUBJECTS[0]) + '</select></div>' +
@@ -2667,19 +3101,79 @@
       '<div class="field"><label for="bd-time">截止时间</label><input id="bd-time" type="time" value="' + esc(f.time || '22:00') + '"></div>' +
       '<div id="bd-form-error"></div>' +
       '<button class="btn block" type="submit"' + (busy ? ' disabled' : '') + '>' + (busy ? '正在拆解…' : 'AI 拆解') + '</button></form>';
-    if (bd) {
-      var msg = bd.mode === 'ai'
-        ? 'AI 已拆解完成，请勾选要加入的子任务。'
-        : (bd.fallbackMessage || '未配置 Key') + '已用模板拆解，请勾选要加入的子任务。';
-      html += '<div class="bd-result"><div class="note' + (bd.mode === 'ai' ? '' : ' warning') + '"><div class="note-body"><b>' + esc(bd.goal) + '</b><br>' + esc(msg) +
-        '<br>截止 ' + esc(fmtDeadline(parseDT(bd.deadline))) + ' · 共 ' + esc(fmtMin(bd.totalMinutes)) + '</div></div>';
-      html += '<div class="bd-list">' + bd.subtasks.map(function (s, i) {
-        return '<label class="bd-pick"><input type="checkbox" data-bd-index="' + i + '" checked><span class="bd-pick-title">' + esc(s.title) + '</span><span class="bd-pick-min">' + esc(fmtMin(s.minutes)) + '</span></label>';
-      }).join('') + '</div>';
-      html += '<div class="btn-row grow"><button class="btn primary" type="button" data-action="bd-add">加入任务清单</button><button class="btn" type="button" data-action="bd-cancel">取消拆解</button></div></div>';
+      if (bd) {
+        var msg = bd.mode === 'ai'
+          ? 'AI 已拆解完成，请勾选要加入的子任务。'
+          : (bd.fallbackMessage || '未配置 Key') + '已用模板拆解，请勾选要加入的子任务。';
+        html += '<div class="bd-result"><div class="note' + (bd.mode === 'ai' ? '' : ' warning') + '"><div class="note-body"><b>' + esc(bd.goal) + '</b><br>' + esc(msg) +
+          '<br>截止 ' + esc(fmtDeadline(parseDT(bd.deadline))) + ' · 共 ' + esc(fmtMin(bd.totalMinutes)) + '</div></div>';
+        html += '<div class="bd-list">' + bd.subtasks.map(function (s, i) {
+          return '<label class="bd-pick"><input type="checkbox" data-bd-index="' + i + '" checked><span class="bd-pick-title">' + esc(s.title) + '</span><span class="bd-pick-min">' + esc(fmtMin(s.minutes)) + '</span></label>';
+        }).join('') + '</div>';
+        html += '<div class="btn-row grow"><button class="btn primary" type="button" data-action="bd-add">加入任务清单</button><button class="btn" type="button" data-action="bd-cancel">取消拆解</button></div></div>';
+      }
     }
-    html += '</details>';
+    html += '</div>';
     return html;
+  }
+
+  // 新建任务弹窗（替代原页面内 <details> 下拉面板）
+  function renderAddTaskModal() {
+    var drafts = state.drafts || [];
+    var html = '<h3>新建任务</h3><div class="sheet-sub">支持一句话添加（含周期任务）、手动填写与 AI 拆解</div>';
+    html += '<div class="home-add modal-nl"><input type="text" id="cal-nl" aria-label="一句话添加" placeholder="一句话添加：如「12月10日到1月10日 每周一早上10点完成作业」" value="' + esc(state.nlDraft || '') + '">' +
+      '<button class="btn primary" type="button" data-action="nl-parse" data-target="cal-nl">解析并添加</button></div>';
+    html += '<div class="modal-divider"></div>';
+    if (state.addError) html += '<div class="form-error modal-err-box">' + esc(state.addError) + '</div>';
+    if (drafts.length) {
+      html += '<div class="note modal-draft-note"><div class="note-body"><b>已解析出 ' + drafts.length + ' 条任务</b><br>' +
+        drafts.map(function (d, i) {
+          return (i + 1) + '. ' + esc(d.title) + ' · ' + esc(fmtMin(d.minutes)) + (d.start && d.end ? ' · ' + esc(d.start) + '–' + esc(d.end) : '') + ' · 截止 ' + esc(fmtDeadline(parseDT(d.deadline)));
+        }).join('<br>') + '<br>可在下方逐条修改，确认后点「保存全部」。</div></div>';
+    }
+    html += taskFormHtml(drafts);
+    html += breakdownHtml();
+    html += '<div class="btn-row modal-cancel-row"><button class="btn block" type="button" data-action="close-modal">取消</button></div>';
+    openModal(html);
+  }
+  function openAddTaskModal() {
+    state.addError = '';
+    state.addModalOpen = true;
+    state.courseModalOpen = false;
+    renderAddTaskModal();
+  }
+
+  // 课程表抓取与导入弹窗（设置页只放入口按钮，整个抓取-预览-导入流程都在弹窗内完成）
+  function renderCourseFetchModal() {
+    var sem = currentSemester();
+    var html = '<h3>课程表抓取</h3><div class="sheet-sub">输入网址抓取或粘贴课表文字，核对后导入学期</div>';
+    html += '<div class="form-stack course-modal-inputs">' +
+      '<div class="field"><label for="course-url">课程表网址</label><input id="course-url" type="url" inputmode="url" autocomplete="off" placeholder="课程表网址，例如 https://jw.example.edu.cn/kebiao" value="' + esc(state.courseUrl || '') + '"></div>' +
+      '<div class="btn-row"><button class="btn primary" type="button" data-action="course-fetch">AI 抓取课程表</button>' +
+      (window.AndroidBridge && window.AndroidBridge.openCourseLogin ? '<button class="btn" type="button" data-action="course-open-login">打开网页登录并抓取</button>' : '') + '</div>' +
+      '<div class="field"><label for="course-text">或直接粘贴课表文字 / 网页源代码</label><textarea id="course-text" placeholder="例如：&#10;周一 第1-2节 高等数学 教A-201 张三 1-16周&#10;周三 10:00-11:40 大学英语 B203 1-8周">' + esc(state.courseText || '') + '</textarea></div>' +
+      '<div class="btn-row"><button class="btn" type="button" data-action="course-parse-text">从文本提取</button></div>' +
+      (state.courseBusy ? '<p class="course-hint" role="status">' + esc(state.courseBusy) + '</p>' : '') + '</div>';
+    var prev = state.coursePreview;
+    if (prev && prev.courses && prev.courses.length) {
+      html += '<div class="course-preview modal-course-preview"><div class="sec-head"><h2>待导入的课程</h2><small>' + prev.courses.length + ' 节</small></div>' +
+        prev.courses.map(function (c) {
+          return '<div class="course-row"><span class="course-day">' + COURSE_DAY_LABELS[c.day - 1] + '</span><span class="course-time">' + esc(c.start) + '–' + esc(c.end) + '</span><strong class="course-name">' + esc(c.name) + '</strong><span class="course-room">' + esc(c.room || '教室未注明') + (c.teacher ? '<br><span class="course-teacher-tag">教师：' + esc(c.teacher) + '</span>' : '') + '</span></div>';
+        }).join('') +
+        '<div class="field course-import-sem-field"><label for="course-import-sem">导入到学期</label><select id="course-import-sem">' +
+        semesterOptionsHtml(loadSemesters(), sem.id) + '</select></div>' +
+        '<div class="btn-row"><button class="btn primary" type="button" data-action="course-import">导入课程（' + prev.courses.length + ' 节）</button><button class="btn" type="button" data-action="course-discard">放弃</button></div></div>';
+    }
+    var count = semesterCourses(sem.id).length;
+    html += '<div class="course-modal-foot">' +
+      (count ? '<button class="btn small danger" type="button" data-action="course-clear">清空当前学期课程（' + count + ' 节）</button>' : '') +
+      '<button class="btn small" type="button" data-action="close-modal">关闭</button></div>';
+    openModal(html);
+  }
+  function openCourseFetchModal() {
+    state.courseModalOpen = true;
+    state.addModalOpen = false;
+    renderCourseFetchModal();
   }
 
   // ------------------------------------------------------------------ 页面
@@ -2721,8 +3215,8 @@
     });
     var hourPx = axisHourPx(placements.map(function (p) { return p.geo; }));
     var hours = '';
-    for (var h = AXIS_START / 60; h < AXIS_END / 60; h++) hours += '<div class="dt-hour"><span>' + pad(h) + ':00</span></div>';
-    hours += '<div class="dt-hour dt-hour-end"><span>' + pad(AXIS_END / 60) + ':00</span></div>';
+    for (var m = AXIS_START; m < AXIS_END; m += 60) hours += '<div class="dt-hour"><span>' + clockText(m) + '</span></div>';
+    hours += '<div class="dt-hour dt-hour-end"><span>' + clockText(AXIS_END) + '</span></div>';
     var items = placements.map(function (p) {
       var b = p.b, s = p.s, geo = p.geo;
       var top = Math.min(geo.top, 99).toFixed(3), height = geo.height.toFixed(3);
@@ -2748,7 +3242,7 @@
         markers += '<button class="dt-status p-' + esc(b.priority || 'medium') + '" type="button" data-action="task-status" data-id="' + pid +
           '" data-status="' + nextStatus + '" data-priority="' + esc(b.priority || 'medium') + '"' +
           (isCourse ? ' data-course="1" data-title="' + esc(b.title || '') + '"' : '') +
-          ' aria-label="' + aria + '（当前重要程度' + plabel + '，长按切换）" title="' + aria + '（长按切换重要程度）">' + (done ? '✓' : '') + '</button>';
+          ' aria-label="' + aria + '（当前重要程度' + plabel + '）" title="' + aria + '">' + (done ? '✓' : '') + '</button>';
       }
       var toneCls = subject ? ' subj-' + subjectTone(subject) : '';
       var hint = isCourse ? '<span class="dt-course-mark" aria-hidden="true">课</span>' : '';
@@ -2757,7 +3251,7 @@
         '<span class="dt-block-title">' + esc(b.title || '') + '</span></div>';
     }).join('');
     var empty = placements.length ? '' : '<div class="dt-empty">' + (emptyHtml || '这一天还没有安排') + '</div>';
-    return '<div class="dt" style="--dt-hour:' + hourPx + 'px" data-hour-px="' + hourPx + '"><div class="dt-hours" aria-hidden="true">' + hours + '</div>' +
+    return '<div class="dt" style="--dt-hour:' + hourPx + 'px;--dt-span:' + (AXIS_SPAN / 60).toFixed(4) + '" data-hour-px="' + hourPx + '"><div class="dt-hours" aria-hidden="true">' + hours + '</div>' +
       '<div class="dt-track">' + items + empty + '</div></div>';
   }
 
@@ -2765,12 +3259,14 @@
     var tasks = loadTasks(), plan = loadPlan();
     var now = new Date();
     var today = dateKey(now);
-    var sem = currentSemester();
     var todayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    var courseMap = courseOccurrencesByDate(semesterCourses(sem.id), sem.startDate, todayDate, todayDate);
+    var courseMap = courseOccBySemesterDate(todayDate, todayDate);
     var blocks = todayTaskBlocks(tasks, plan, now).concat(courseMap[today] || []);
+    // 学习时间轴紧凑胶囊按钮直接跟在日期后面，点击弹窗修改起止时间
     var html = '<div class="home-top"><h1>' +
-      (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + WEEKDAYS[(now.getDay() + 6) % 7] + '</h1></div>';
+      (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + WEEKDAYS[(now.getDay() + 6) % 7] + '</h1>' +
+      '<button class="axis-chip" type="button" data-action="axis-edit" aria-label="修改学习时间轴" title="修改学习时间轴">' +
+      clockText(AXIS_START) + '–' + clockText(AXIS_END) + '<span class="axis-chip-tag">修改</span></button></div>';
     html += dayTimelineHtml(today, blocks,
       '今天没有到期任务 · <button class="link" type="button" data-action="goto-add">添加任务</button>', true);
     return html;
@@ -2878,7 +3374,8 @@
         } else {
           titleHtml = esc(t.title || '');
         }
-        return '<div class="task-row' + (done ? ' is-done' : '') + (expired ? ' is-expired' : '') + (isCourse ? ' is-course' : '') + '">' +
+        return '<div class="task-row' + (done ? ' is-done' : '') + (expired ? ' is-expired' : '') + (isCourse ? ' is-course' : '') + '"' +
+          (isCourse ? '' : ' data-id="' + esc(t.id == null ? '' : t.id) + '"') + '>' +
           '<span class="task-row-time">' + esc(taskTimeLabel(t, dl)) + '</span>' +
           '<span class="task-row-title">' + titleHtml + '</span>' +
           '<span class="task-row-state" aria-label="' + (done ? '已完成' : (expired ? '已过期' : '未完成')) + '">' + (done ? '✓' : '') + '</span></div>';
@@ -2901,9 +3398,9 @@
     var tasks = loadTasks();
     var now = new Date();
     var y = state.calYear, m = state.calMonth;
-    var semCal = currentSemester();
     var calFirst = new Date(y, m - 1, 1), calLast = new Date(y, m, 0);
-    var courseOcc = courseOccurrencesByDate(semesterCourses(semCal.id), semCal.startDate, calFirst, calLast);
+    // 课程按日期所属学期显示：只要学期还在就不消失，与当前切换选中的学期无关
+    var courseOcc = courseOccBySemesterDate(calFirst, calLast);
     var courseItems = [];
     Object.keys(courseOcc).forEach(function (k) {
       (courseOcc[k] || []).forEach(function (c) {
@@ -2968,7 +3465,8 @@
     });
     html += '</div>';
     html += '<div class="cal-foot"><span>本月共 ' + grid.totalTasks + ' 项 · 待完成 ' + grid.pending + ' · 已完成 ' + grid.done + ' · 预计 ' + esc(fmtMin(grid.totalMinutes)) + '</span>' +
-      '<span class="cal-legend"><i class="cal-ring-dot is-free"></i>适中<i class="cal-ring-dot is-busy"></i>忙<i class="cal-ring-dot is-course"></i>课</span></div></div>';
+      '<span class="cal-legend"><span class="cal-lg-item"><i class="cal-ring-dot is-free"></i>适中</span><span class="cal-lg-item"><i class="cal-ring-dot is-busy"></i>忙</span><span class="cal-lg-item"><i class="cal-ring-dot is-course"></i>课</span></span></div></div>';
+    html += '<p class="hint cal-list-hint">下方任务总览：长按任务条目可删除或修改（课程请在「课程」页调整）。</p>';
     html += monthTaskListHtml(allTasks, y, m, now);
     return html;
   }
@@ -2979,86 +3477,31 @@
   }
 
   function renderTasks() {
-    var drafts = state.drafts || [];
-    var html = '<div class="sec-head"><h2>日历</h2><button class="btn small" type="button" data-action="toggle-add">' +
-      (state.showAddForm ? '收起' : '＋ 新建任务') + '</button></div>';
-    if (state.showAddForm) {
-      html += '<details class="task-form-wrap" open><summary>' + (drafts.length ? '已解析 ' + drafts.length + ' 条任务' : '新建任务') + '</summary><div class="card">';
-      html += '<div class="home-add"><input type="text" id="cal-nl" aria-label="一句话添加" placeholder="一句话添加：明天下午三点前交英语作文 40 分钟">' +
-        '<button class="btn primary" type="button" data-action="nl-parse" data-target="cal-nl">添加</button></div>';
-      if (drafts.length) {
-        html += '<div class="note"><div class="note-body"><b>已解析出 ' + drafts.length + ' 条任务</b><br>' +
-          drafts.map(function (d, i) {
-            return (i + 1) + '. ' + esc(d.title) + ' · ' + esc(fmtMin(d.minutes)) + (d.start && d.end ? ' · 计划 ' + esc(d.start) + '–' + esc(d.end) : '') + ' · 截止 ' + esc(fmtDeadline(parseDT(d.deadline)));
-          }).join('<br>') + '<br>逐条核对（可修改），确认后点下方一起保存。</div></div>';
-      }
-      html += taskFormHtml(drafts);
-      html += breakdownHtml();
-      html += '</div></details>';
-    }
-    html += planSectionHtml();
-    html += slotsSectionHtml();
+    var html = '<div class="sec-head"><h2>日历</h2><button class="btn small" type="button" data-action="toggle-add">＋ 新建任务</button></div>';
     html += '<div id="task-view">' + calendarViewHtml() + '</div>';
     return html;
   }
-
-  function planSectionHtml() {
-    var prefs = loadPrefs(), plan = loadPlan();
-    var html = '<details class="plan-fold"' + (state.planOpen ? ' open' : '') + '><summary>生成计划（学习 / 休息节奏）</summary><div class="card">';
-    html += '<div class="field-row"><div class="field"><label for="plan-study">学习时长（分钟）</label>' +
-      '<input id="plan-study" type="number" min="10" max="120" step="5" value="' + prefs.study + '"></div>' +
-      '<div class="field"><label for="plan-rest">休息时长（分钟）</label>' +
-      '<input id="plan-rest" type="number" min="0" max="60" step="5" value="' + prefs.rest + '"></div></div>' +
-      '<div class="btn-row"><button class="btn primary block" type="button" data-action="plan-generate">保存时长并生成计划</button></div>';
-    if (plan && plan.blocks && plan.blocks.length) {
-      html += planBannerHtml(plan) + planBlocksHtml(plan.blocks.concat(restBlocksFor(plan.blocks, prefs.rest)), planCourseMap(plan));
-    }
-    html += '</div></details>';
-    return html;
-  }
-
-  function slotsSectionHtml() {
-    var slots = loadSlots();
-    var html = '<details class="plan-fold"' + (state.slotsOpen ? ' open' : '') + '><summary>学习时间轴（每周可学习的时段）</summary><div class="card">';
-    html += '<form id="slot-form" class="form-stack" novalidate>' +
-      '<div class="field"><label for="sl-day">星期</label><select id="sl-day">' +
-      WEEKDAYS.map(function (w, i) { return '<option value="' + i + '">' + esc(w) + '</option>'; }).join('') + '</select></div>' +
-      '<div class="field-row"><div class="field"><label for="sl-start">开始</label><input id="sl-start" type="time" value="19:00"></div>' +
-      '<div class="field"><label for="sl-end">结束</label><input id="sl-end" type="time" value="21:00"></div></div>' +
-      '<div id="slot-form-error"></div><div class="btn-row"><button class="btn primary block" type="submit">添加时段</button></div></form>';
-    if (!slots.length) {
-      html += '<p class="hint">还没有学习时间轴。</p>';
-    } else {
-      html += slots.map(function (s) {
-        var s1 = minuteOf(s.start), e1 = minuteOf(s.end);
-        var len = (s1 !== null && e1 !== null) ? (e1 - s1) : 0;
-        return '<div class="slot-row"><span class="slot-day">' + esc(WEEKDAYS[parseInt(s.weekday, 10)] || '') + '</span>' +
-          '<span class="slot-time">' + esc(s.start) + ' – ' + esc(s.end) + '</span>' +
-          '<span class="slot-len">' + esc(fmtMin(len)) + '</span>' +
-          '<button class="btn small danger" type="button" data-action="slot-delete" data-id="' + esc(s.id) + '">删除</button></div>';
-      }).join('');
-    }
-    html += '</div></details>';
-    return html;
-  }
-
 
   function renderSettings() {
     var s = getSettings(), tasks = loadTasks(), slots = loadSlots();
     var configured = deepseekEnabled();
     var html = '<div class="sec-head"><h2>AI 配置</h2></div>';
     html += '<form id="settings-form" class="form-stack">' +
-      '<div class="field"><label for="set-key">DEEPSEEK_API_KEY</label><input id="set-key" type="password" autocomplete="off" placeholder="' + (configured ? '留空保持当前' : '留空保持本地规则模式') + '" value="' + esc(s.deepseekKey) + '"></div>' +
-      '<div class="field"><label for="set-base">接口地址</label><input id="set-base" type="text" value="' + esc(s.base) + '"></div>' +
-      '<div class="field-row"><div class="field"><label for="set-model">模型</label><input id="set-model" type="text" value="' + esc(s.model) + '"></div>' +
+      '<p class="ai-small-note ai-top-note">默认使用 DeepSeek；也支持填写其他兼容 OpenAI 接口（Chat Completions）的 AI 服务。</p>' +
+      '<div class="field"><label for="set-key">API Key</label><input id="set-key" type="password" autocomplete="off" placeholder="' + (configured ? '留空保持当前' : '默认 DeepSeek，填入 API Key 后启用') + '" value="' + esc(s.deepseekKey) + '">' +
+      '<p class="ai-small-note">这里是默认 DeepSeek 的 Key；用其他服务商时换成对应的 Key 即可。</p></div>' +
+      '<div class="field"><label for="set-base">接口地址</label><input id="set-base" type="text" value="' + esc(s.base) + '">' +
+      '<p class="ai-small-note">默认 https://api.deepseek.com（Kimi 可填 https://api.moonshot.cn/v1，通义可填 https://dashscope.aliyuncs.com/compatible-mode/v1）。</p></div>' +
+      '<div class="field-row"><div class="field"><label for="set-model">模型</label><input id="set-model" type="text" value="' + esc(s.model) + '">' +
+      '<p class="ai-small-note">默认 deepseek-chat，换服务时填对应模型名。</p></div>' +
       '<div class="field"><label for="set-timeout">超时（秒）</label><input id="set-timeout" type="number" min="8" max="60" step="1" value="' + Math.round(s.timeoutMs / 1000) + '"></div></div>' +
       '<button class="btn primary block" type="submit">保存 AI 设置</button>' +
       '<div class="btn-row grow"><button class="btn" type="button" data-action="ai-test">测试 AI 连接</button>' +
       '<button class="btn" type="button" data-action="clear-key"' + (configured ? '' : ' disabled') + '>清除 Key</button></div>' +
       '<div id="ai-test-result"></div></form>';
-    var prefs = loadPrefs();
-
-    html += courseFetchHtml();
+    var prefs = loadPrefs(), csemS = currentSemester();
+    html += '<div class="sec-head"><h2>课程表</h2></div>' +
+      '<button class="btn block course-fetch-entry" type="button" data-action="open-course-fetch">课程表抓取与导入（' + esc(csemS.name) + ' · 已存 ' + semesterCourses(csemS.id).length + ' 节）</button>';
     html += '<div class="sec-head"><h2>本机数据</h2></div>';
     html += '<div class="form-stack">' +
       '<button class="btn small block" type="button" data-action="export-csv">导出任务 CSV</button>' +
@@ -3091,20 +3534,6 @@
   function hideAiMask() {
     var el = document.getElementById('aiMask');
     if (el && el.parentNode) el.parentNode.removeChild(el);
-  }
-  function copyToClipboard(text) {
-    var t = String(text || '');
-    try {
-      if (window.AndroidBridge && window.AndroidBridge.copyText) { window.AndroidBridge.copyText(t); return; }
-      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t); return; }
-    } catch (e) {}
-    try {
-      var ta = document.createElement('textarea');
-      ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
-      document.body.appendChild(ta); ta.focus(); ta.select();
-      try { document.execCommand('copy'); } catch (e) {}
-      document.body.removeChild(ta);
-    } catch (e) {}
   }
   function restBlocksFor(blocks, restMin) {
     var rest = Math.max(0, parseInt(restMin, 10) || 0);
@@ -3147,22 +3576,6 @@
     });
     return out;
   }
-  function conflictReportText(list) {
-    return (list || []).map(function (c) { return c.date + ' ' + c.start + '–' + c.end + ' ' + c.title; }).join('\n');
-  }
-  function showConflictModal(list) {
-    var text = conflictReportText(list);
-    state.conflictText = text;
-    var items = (list || []).map(function (c) {
-      return '<li>' + esc(c.date + ' ' + c.start + '–' + c.end + ' ' + c.title) + '</li>';
-    }).join('');
-    openModal('<h3>课程优先，这 ' + list.length + ' 个任务被上课时间占用</h3>' +
-      '<div class="sheet-sub">已自动移出日程。</div>' +
-      '<ul class="conflict-list">' + items + '</ul>' +
-      '<textarea class="conflict-text" rows="' + Math.min(8, list.length + 1) + '" readonly>' + esc(text) + '</textarea>' +
-      '<div class="btn-row"><button class="btn primary" type="button" data-action="copy-conflict-text">一键复制</button>' +
-      '<button class="btn" type="button" data-action="close-modal">知道了</button></div>');
-  }
   function taskCourseConflict(courses, semesterStart, dateStr, startMin, endMin) {
     if (!courses || !courses.length) return '';
     var day = parseDateOnly(dateStr);
@@ -3180,17 +3593,14 @@
     return '';
   }
 
+  // 全局设定：不能在当前时间轴范围之外添加 / 移入任务（所有入口统一判断为添加失败）
+  function studyWindowErrMsg(prefix) {
+    var sTxt = clockText(AXIS_START).replace(/^0/, ''), eTxt = clockText(AXIS_END).replace(/^0/, '');
+    return (prefix || '') + '这份时间轴只留了 ' + sTxt + ' 到 ' + eTxt + ' 的位置，超出的时段，它装不下，我们换个时间安放就好。';
+  }
   function taskInStudyWindow(day, startMin, endMin) {
-    var slots = loadSlots();
-    if (!slots.length) return true;
-    var d = parseDateOnly(day);
-    if (!d) return true;
-    var wd = weekdayIndex(d);
-    var ranges = slots.filter(function (s) { return parseInt(s.weekday, 10) === wd; })
-      .map(function (s) { return [minuteOf(s.start), minuteOf(s.end)]; })
-      .filter(function (r) { return r[0] !== null && r[1] !== null && r[1] > r[0]; });
-    if (!ranges.length) return true;
-    return ranges.some(function (r) { return r[0] <= startMin && endMin <= r[1]; });
+    if (startMin == null || endMin == null) return false;
+    return startMin >= AXIS_START && endMin <= AXIS_END && endMin > startMin;
   }
 
 
@@ -3268,6 +3678,67 @@
 
   // ------------------------------------------------------------------ 事件
   // 长按状态圆圈 → 切换重要程度（高 → 中 → 低 → 高）
+  // 保存周期展开任务：逐个日期校验「全天时间轴 + 撞课 + 已有任务重叠 + 是否已过当天时段」，
+  // 保存所有可安排的实例，跳过冲突 / 已过期实例并列出明细（不让某一天撞课拖垮整月计划）
+  function saveRecurringDrafts(res, drafts, existing, nowP) {
+    var info = res.recurInfo || {};
+    var okList = [], skipped = [], pastSkipped = 0;
+    for (var i = 0; i < drafts.length; i++) {
+      var d = drafts[i];
+      var dayKeyS = String(d.deadline || '').slice(0, 10);
+      var endStamp = parseDT(dayKeyS + ' ' + (d.end || '23:59'));
+      if (endStamp && endStamp.getTime() <= nowP.getTime()) { pastSkipped++; continue; }
+      var v = validateTaskInput({
+        title: d.title, subject: d.subject, kind: d.kind, priority: d.priority, minutes: d.minutes,
+        deadline: d.deadline, notes: '', start: d.start || '', end: d.end || ''
+      }, nowP);
+      if (v.errors.length) { skipped.push({ date: dayKeyS, reason: v.errors[0] }); continue; }
+      var sm = minuteOf(v.cleaned.start), em = minuteOf(v.cleaned.end);
+      if (!taskInStudyWindow(dayKeyS, sm, em)) { skipped.push({ date: dayKeyS, reason: '超出学习时段' }); continue; }
+      var ctx = semesterContextForDate(dayKeyS);
+      var cnote = taskCourseConflict(ctx.courses, ctx.startDate, dayKeyS, sm, em);
+      if (cnote) { skipped.push({ date: dayKeyS, reason: '与课程「' + (cnote.split('「')[1] || '').split('」')[0] + '」上课时间重叠' }); continue; }
+      var cf = findSlotConflict(v.cleaned, existing.concat(okList), []);
+      if (cf) { skipped.push({ date: dayKeyS, reason: '与「' + (cf.task.title || '已有任务') + '」冲突' }); continue; }
+      okList.push(v.cleaned);
+    }
+    closeModal();
+    state.drafts = []; state.nlDraft = ''; state.showAddForm = false; state.page = 'tasks';
+    var title = (info && info.ruleLabel) ? (drafts[0] ? drafts[0].title : '周期任务') : '周期任务';
+    var tName = drafts[0] ? drafts[0].title : '';
+    var timeLabel = (drafts[0] && drafts[0].start) ? (drafts[0].start + '–' + drafts[0].end) : '';
+    if (okList.length) {
+      var created = okList.map(function (c) { return addTask(c); });
+      var first = created.slice().sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; })[0];
+      if (first && first.deadline) {
+        var dlNew = parseDT(first.deadline);
+        if (dlNew) { state.calYear = dlNew.getFullYear(); state.calMonth = dlNew.getMonth() + 1; state.calDay = dateKey(dlNew); }
+      }
+    }
+    render();
+    var addedLines = okList.slice(0, 14).map(function (c) {
+      var d = parseDateOnly(c.deadline.slice(0, 10));
+      return '<li>' + esc(c.deadline.slice(0, 10)) + ' ' + (d ? esc(WEEKDAYS[weekdayIndex(d)]) : '') + ' · ' + esc(c.start) + '–' + esc(c.end) + '</li>';
+    }).join('') + (okList.length > 14 ? '<li>… 共 ' + okList.length + ' 次</li>' : '');
+    var skipAll = skipped.length + pastSkipped;
+    var skipHtml = '';
+    if (skipAll) {
+      var skLines = skipped.slice(0, 8).map(function (x) { return '<li>' + esc(x.date) + ' · ' + esc(x.reason) + '</li>'; }).join('') +
+        (pastSkipped ? '<li>另有 ' + pastSkipped + ' 次当天时间已过，未安排</li>' : '');
+      skipHtml = '<div class="recur-skip"><p><b>跳过 ' + skipAll + ' 个日期</b>（不挤掉课程与已有任务）：</p><ul class="conflict-list">' + skLines + '</ul></div>';
+    }
+    var note = (info.defaultEndNote ? '<p class="hint">' + esc(info.defaultEndNote) + '（' + esc(info.rangeText || '') + '）</p>' : '') +
+      (info.truncated ? '<p class="hint">单次最多生成 ' + MAX_REPEAT_TASKS + ' 条，超出部分已省略。</p>' : '');
+    var headTitle = okList.length
+      ? '已添加 ' + okList.length + ' 次周期任务'
+      : '没有可安排的日期';
+    openModal('<h3>' + esc(headTitle) + '</h3><div class="sheet-sub">' + esc(tName) + ' · ' + esc(timeLabel) + ' · ' + esc(info.ruleLabel || '周期') + '</div>' +
+      note +
+      (okList.length ? '<p class="hint" style="margin:8px 0 4px">已加入日历的日期：</p><ul class="recur-ok-list">' + addedLines + '</ul>' : '<p class="hint">这些日期都与课程或已有任务冲突、或时间已过，未做任何添加。</p>') +
+      skipHtml +
+      '<div class="btn-row"><button class="btn primary block" type="button" data-action="close-modal">知道了</button></div>');
+  }
+
   function applyPriority(id, priority, isCourse) {
     if (isCourse) {
       var key = String(id);
@@ -3295,29 +3766,531 @@
         if (String(x.id) === String(id)) { cur = x.priority || 'medium'; label = x.title || ''; }
       });
     }
-    var btns = ['high', 'medium', 'low'].map(function (p) {
-      return '<button class="btn' + (p === cur ? ' primary' : '') + '" type="button" data-action="set-priority" data-id="' +
-        esc(id) + '" data-priority="' + p + '" data-course="' + (isCourse ? '1' : '0') + '">' + esc(PRIORITY_LABELS[p] || p) + '</button>';
+    var opts = ['high', 'medium', 'low'].map(function (p) {
+      var on = p === cur;
+      return '<button class="prio-option p-' + p + (on ? ' is-active' : '') + '" type="button" data-action="set-priority" data-id="' +
+        esc(id) + '" data-priority="' + p + '" data-course="' + (isCourse ? '1' : '0') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
+        '<span class="prio-dot">' + (on ? '✓' : '') + '</span><span class="prio-name">' + esc(PRIORITY_LABELS[p] || p) + '</span></button>';
     }).join('');
     openModal('<h3>选择重要程度</h3><div class="sheet-sub">' + esc(label) + '</div>' +
-      '<div class="btn-row">' + btns + '<button class="btn" type="button" data-action="close-modal">取消</button></div>');
+      '<div class="prio-picker">' + opts + '</div>' +
+      '<div class="btn-row"><button class="btn block" type="button" data-action="close-modal">取消</button></div>');
   }
 
-  function openRescheduleModal(id, isCourse) {
-    if (isCourse) { toast('课程时间由课表决定，如需调整请在「设置 → 上课时间」修改。'); return; }
+  // 日历页长按任务 → 选择「修改」或「删除」
+  function openTaskActionMenu(id) {
     var t = null;
     loadTasks().forEach(function (x) { if (String(x.id) === String(id)) t = x; });
     if (!t) return;
     state.reschedId = String(id);
+    openModal('<h3>任务操作</h3><div class="sheet-sub">' + esc(t.title || '') + '</div>' +
+      '<div class="task-menu-stack">' +
+      '<button class="btn primary block" type="button" data-action="edit-task" data-id="' + esc(id) + '">修改任务</button>' +
+      '<button class="btn danger block" type="button" data-action="task-delete" data-id="' + esc(id) + '">删除任务</button>' +
+      '</div>' +
+      '<div class="btn-row"><button class="btn block" type="button" data-action="close-modal">取消</button></div>');
+  }
+
+
+  // 冲突解决流程：先给温柔提示（点「知道了」），再列出想添加与原本安排的任务（初始收起，点击展开可改内容与时间）
+  var CONFLICT_WARM_TEXT = '你看，两件事挤在一起啦，别逼着自己同时奔赴，你的心力，一次只能好好安放一件事。';
+  function findTaskConflicts(candidate, excludeId) {
+    var dayKeyS = candidate && candidate.date ? candidate.date : String(candidate && candidate.deadline || '').slice(0, 10);
+    var sm = minuteOf(candidate && candidate.start), em = minuteOf(candidate && candidate.end);
+    if (!dayKeyS || sm == null || em == null || em <= sm) return { tasks: [], courses: [] };
+    var tasks = [];
+    loadTasks().forEach(function (t) {
+      if (excludeId != null && String(t.id) === String(excludeId)) return;
+      var span = taskSpan(t);
+      if (span && span.day === dayKeyS && span.s < em && span.e > sm) tasks.push(t);
+    });
+    var courses = [];
+    var day = parseDateOnly(dayKeyS);
+    if (day) {
+      var ctx = semesterContextForDate(day);
+      var occ = courseOccurrencesByDate(ctx.courses, ctx.startDate, day, day)[dayKeyS] || [];
+      occ.forEach(function (c) {
+        var cs = minuteOf(c.start), ce = minuteOf(c.end);
+        if (cs != null && ce != null && cs < em && ce > sm) courses.push(c);
+      });
+    }
+    return { tasks: tasks, courses: courses };
+  }
+  function cfItemDay(o) { return (o.date || String(o.deadline || '').slice(0, 10) || '').slice(0, 10); }
+  function clonePlain(o) {
+    var out = {};
+    for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) out[k] = o[k];
+    return out;
+  }
+  function collectNewBatchConflicts(list) {
+    var exMap = {}, crsMap = {}, exList = [], crsList = [], has = false;
+    (list || []).forEach(function (item) {
+      var fc = findTaskConflicts(item, null);
+      if (fc.tasks.length || fc.courses.length) has = true;
+      fc.tasks.forEach(function (t) { var k = String(t.id); if (!exMap[k]) { exMap[k] = 1; exList.push(clonePlain(t)); } });
+      fc.courses.forEach(function (c) { var k = [c.title, c.date, c.start, c.end].join('|'); if (!crsMap[k]) { crsMap[k] = 1; crsList.push(c); } });
+    });
+    // 同一批新任务彼此之间重叠也算冲突
+    for (var i = 0; i < (list || []).length; i++) {
+      var si = minuteOf(list[i].start), ei = minuteOf(list[i].end), di = String(list[i].deadline || '').slice(0, 10);
+      for (var j = i + 1; j < (list || []).length; j++) {
+        var sj = minuteOf(list[j].start), ej = minuteOf(list[j].end), dj = String(list[j].deadline || '').slice(0, 10);
+        if (di && di === dj && si != null && ei != null && sj != null && ej != null && Math.max(si, sj) < Math.min(ei, ej)) has = true;
+      }
+    }
+    return { has: has, existing: exList, courses: crsList };
+  }
+  function startConflictFlow(pending, existing, courses, mode, editId) {
+    state.conflictFlow = {
+      mode: mode || 'add', editId: editId != null ? String(editId) : null,
+      pending: (pending || []).map(function (o) { var c = clonePlain(o); c.date = cfItemDay(c); return c; }),
+      existing: (existing || []).map(function (o) { var c = clonePlain(o); c.date = cfItemDay(c); return c; }),
+      courses: (courses || []).slice(),
+      expanded: null, hint: ''
+    };
+    openModal('<h3>两件事挤在一起啦</h3>' +
+      '<div class="axis-warm-msg">' + esc(CONFLICT_WARM_TEXT) + '</div>' +
+      '<div class="btn-row"><button class="btn primary block" type="button" data-action="conflict-show-detail">去修改</button></div>');
+  }
+  function cfEditorHtml(kind, idx, o) {
+    var pre = 'data-cf-kind="' + kind + '" data-cf-idx="' + idx + '"';
+    return '<div class="cf-edit-body">' +
+      '<div class="field"><label>任务内容</label><input type="text" maxlength="40" ' + pre + ' data-cf-field="title" value="' + esc(o.title || '') + '"></div>' +
+      '<div class="field"><label>日期</label><input type="date" ' + pre + ' data-cf-field="date" value="' + esc(cfItemDay(o)) + '"></div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label>开始时间</label><input type="time" ' + pre + ' data-cf-field="start" value="' + esc(o.start || '') + '"></div>' +
+      '<div class="field"><label>结束时间</label><input type="time" ' + pre + ' data-cf-field="end" value="' + esc(o.end || '') + '"></div>' +
+      '</div></div>';
+  }
+  function cfListSection(title, badgeCls, badgeTxt, list, kind) {
+    if (!list.length) return '';
+    var cf = state.conflictFlow || { expanded: null };
+    var rows = list.map(function (o, i) {
+      var key = kind + i, open = cf.expanded === key;
+      var dayStr = cfItemDay(o).slice(5);
+      return '<div class="cf-item' + (open ? ' is-open' : '') + '">' +
+        '<button class="cf-row-head" type="button" data-action="conflict-toggle" data-key="' + key + '" aria-expanded="' + (open ? 'true' : 'false') + '">' +
+        '<span class="cf-badge ' + badgeCls + '">' + esc(badgeTxt) + '</span>' +
+        '<span class="cf-row-main"><span class="cf-row-title">' + esc(o.title || '') + '</span>' +
+        '<span class="cf-row-time">' + esc(dayStr) + ' · ' + esc(o.start || '') + '–' + esc(o.end || '') + '</span></span>' +
+        '<span class="cf-toggle-hint">' + (open ? '收起' : '修改') + '</span></button>' +
+        (open ? cfEditorHtml(kind, i, o) : '') + '</div>';
+    }).join('');
+    return '<div class="cf-sec-title">' + esc(title) + '（' + list.length + '）</div>' + rows;
+  }
+  function renderConflictDetailModal() {
+    var cf = state.conflictFlow;
+    if (!cf) return;
+    var html = '<h3>修改任务</h3>';
+    if (cf.hint) html += '<div class="form-error cf-hint-error">' + esc(cf.hint) + '</div>';
+    html += cfListSection(cf.mode === 'edit' ? '你正在修改的任务' : '想添加的任务', '', cf.mode === 'edit' ? '修改中' : '想添加', cf.pending, 'p');
+    html += cfListSection('原本安排的任务', 'is-old', '原本安排', cf.existing, 'e');
+    if (cf.courses.length) {
+      var cRows = cf.courses.map(function (c, i) {
+        var key = 'c' + i, open = cf.expanded === key;
+        return '<div class="cf-item is-course">' +
+          '<button class="cf-row-head" type="button" data-action="conflict-toggle" data-key="' + key + '" aria-expanded="' + (open ? 'true' : 'false') + '">' +
+          '<span class="cf-badge is-course">课程</span>' +
+          '<span class="cf-row-main"><span class="cf-row-title">' + esc(c.title || '') + '</span>' +
+          '<span class="cf-row-time">' + esc(String(c.date || '').slice(5)) + ' · ' + esc(c.start || '') + '–' + esc(c.end || '') + '</span></span>' +
+          '<span class="cf-toggle-hint">' + (open ? '收起' : '查看') + '</span></button>' +
+          (open ? '<div class="cf-course-detail">上课时间：' + esc(c.start || '') + '–' + esc(c.end || '') + (c.room ? '<br>教室：' + esc(c.room) : '') +
+            '<br>课程时间跟随课表，建议调整上方任务的时间段与课程错开。</div>' : '') + '</div>';
+      }).join('');
+      html += '<div class="cf-sec-title">冲突的课程（' + cf.courses.length + '）</div>' + cRows;
+    }
+    html += '<div class="btn-row cf-bottom-btns"><button class="btn primary" type="button" data-action="conflict-apply">保存调整</button>' +
+      '<button class="btn" type="button" data-action="close-modal">取消</button></div>';
+    openModal(html);
+  }
+  function syncConflictInput(el) {
+    var kind = el.getAttribute('data-cf-kind'), field = el.getAttribute('data-cf-field');
+    if (!kind || !field || !state.conflictFlow) return;
+    var idx = parseInt(el.getAttribute('data-cf-idx'), 10);
+    var target = kind === 'p' ? state.conflictFlow.pending[idx] : state.conflictFlow.existing[idx];
+    if (target) target[field] = el.value;
+  }
+  function applyConflictFlow() {
+    var cf = state.conflictFlow;
+    if (!cf) return;
+    var allItems = cf.pending.concat(cf.existing);
+    for (var i = 0; i < allItems.length; i++) {
+      var o = allItems[i], t = String(o.title || '').replace(/\s+/g, ' ').trim(), day = cfItemDay(o), sm = minuteOf(o.start), em = minuteOf(o.end);
+      if (t.length < 2 || t.length > 40) { toast('任务内容需为 2–40 个字。', 'warning'); return; }
+      if (!day || sm == null || em == null || em <= sm) { toast('请为每项任务选择有效日期和时间段（结束晚于开始）。', 'warning'); return; }
+      if (!taskInStudyWindow(day, sm, em)) { toast(studyWindowErrMsg('保存失败：'), 'warning'); return; }
+      o.title = t; o.start = clockText(sm); o.end = clockText(em); o.deadline = day + ' ' + clockText(em);
+      o.minutes = Math.max(10, Math.min(480, Math.round((em - sm) / 5) * 5));
+      o.date = day;
+    }
+    // 检查改完后是否仍有课程冲突或时间重叠
+    var overlapMsg = '';
+    for (var a = 0; a < cf.pending.length; a++) {
+      var p0 = cf.pending[a], ps = minuteOf(p0.start), pe = minuteOf(p0.end), pd = cfItemDay(p0);
+      var fc0 = findTaskConflicts({ start: p0.start, end: p0.end, deadline: pd + ' ' + p0.end }, cf.mode === 'edit' ? cf.editId : null);
+      // 排除将在本次一起写入且已修改时间的 existing 旧数据干扰：用工作副本集合自行比对
+      var crsHit = fc0.courses.length > 0;
+      if (crsHit) { cf.expanded = 'p' + a; cf.hint = '「' + p0.title + '」仍与上课时间重叠，再调整一下时间或课程内容。'; renderConflictDetailModal(); return; }
+      // 与其他待添加项重叠
+      for (var b = a + 1; b < cf.pending.length; b++) {
+        var p1 = cf.pending[b], qs = minuteOf(p1.start), qe = minuteOf(p1.end);
+        if (cfItemDay(p1) === pd && Math.max(ps, qs) < Math.min(pe, qe)) { cf.expanded = 'p' + a; cf.hint = '「' + p0.title + '」与「' + p1.title + '」时间仍重叠，请错开。'; renderConflictDetailModal(); return; }
+      }
+      // 与原有任务重叠（排除正在本次编辑/替换的目标）
+      var exIds = {};
+      cf.existing.forEach(function (x) { exIds[String(x.id)] = 1; });
+      if (cf.mode === 'edit') exIds[String(cf.editId)] = 1;
+      var untouched = loadTasks().filter(function (t) { return !exIds[String(t.id)]; });
+      var cfT = findSlotConflict(p0, untouched, []);
+      if (cfT) {
+        // 若与某个也在本次列表里的原有任务重叠，检查该原有任务工作副本；untouched 已排除 existing，这里补充比对 existing 工作副本
+      }
+      for (var e = 0; e < cf.existing.length; e++) {
+        var ex0 = cf.existing[e], es = minuteOf(ex0.start), ee = minuteOf(ex0.end);
+        if (cf.mode === 'edit' && String(ex0.id) === String(cf.editId)) continue;
+        if (cfItemDay(ex0) === pd && Math.max(ps, es) < Math.min(pe, ee)) { cf.expanded = 'p' + a; cf.hint = '「' + p0.title + '」与「' + ex0.title + '」时间仍重叠，请错开。'; renderConflictDetailModal(); return; }
+      }
+      if (cfT) { cf.expanded = 'p' + a; cf.hint = '「' + p0.title + '」与原有任务「' + (cfT.task.title || '') + '」时间仍重叠，请错开。'; renderConflictDetailModal(); return; }
+    }
+    // 校验被修改过的原有任务之间、与未动任务之间也不重叠
+    for (var e1 = 0; e1 < cf.existing.length; e1++) {
+      var ea = cf.existing[e1], eas = minuteOf(ea.start), eae = minuteOf(ea.end), eday = cfItemDay(ea);
+      for (var e2 = e1 + 1; e2 < cf.existing.length; e2++) {
+        var eb = cf.existing[e2];
+        if (cfItemDay(eb) === eday && Math.max(eas, minuteOf(eb.start)) < Math.min(eae, minuteOf(eb.end))) { cf.expanded = 'e' + e1; cf.hint = '两项原本的任务「' + ea.title + '」「' + eb.title + '」时间仍重叠，请错开。'; renderConflictDetailModal(); return; }
+      }
+      var exIds2 = {};
+      cf.existing.forEach(function (x) { exIds2[String(x.id)] = 1; });
+      var restOthers = loadTasks().filter(function (t) { return !exIds2[String(t.id)] && String(t.id) !== String(cf.editId); });
+      var cfE = findSlotConflict(ea, restOthers, []);
+      if (cfE) { cf.expanded = 'e' + e1; cf.hint = '「' + ea.title + '」与任务「' + (cfE.task.title || '') + '」时间仍重叠，请错开。'; renderConflictDetailModal(); return; }
+    }
+
+    var dbTasks = loadTasks();
+    cf.existing.forEach(function (ex) {
+      dbTasks.forEach(function (t) {
+        if (String(t.id) === String(ex.id)) {
+          t.title = ex.title; t.start = ex.start; t.end = ex.end; t.deadline = ex.deadline; t.minutes = ex.minutes;
+        }
+      });
+    });
+    if (cf.mode === 'edit' && cf.editId != null) {
+      var pMain = cf.pending[0];
+      dbTasks.forEach(function (t) {
+        if (String(t.id) === String(cf.editId)) {
+          t.title = pMain.title; t.priority = pMain.priority || t.priority || 'medium';
+          t.start = pMain.start; t.end = pMain.end; t.deadline = pMain.deadline; t.minutes = pMain.minutes;
+        }
+      });
+      saveTasks(dbTasks);
+      closeModal();
+      toast('已错开冲突并保存修改。', 'success');
+      renderKeepScroll();
+      return;
+    }
+    saveTasks(dbTasks);
+    var created = cf.pending.map(function (p) {
+      return addTask({ title: p.title, subject: p.subject || SUBJECTS[0], kind: p.kind || 'homework', priority: p.priority || 'medium',
+        minutes: p.minutes, deadline: p.deadline, notes: p.notes || '', start: p.start, end: p.end });
+    });
+    closeModal();
+    state.drafts = []; state.nlDraft = ''; state.showAddForm = false; state.page = 'tasks';
+    if (created[0] && created[0].deadline) {
+      var dl0 = parseDT(created[0].deadline);
+      if (dl0) { state.calYear = dl0.getFullYear(); state.calMonth = dl0.getMonth() + 1; state.calDay = dateKey(dl0); }
+    }
+    render();
+    toast('已错开时间，为你添加 ' + created.length + ' 条任务。', 'success');
+  }
+
+  var COURSE_SQUEEZE_TEXT = '你满心规划的时间表，还没给课程留位置，别只顾着填满时间，别忘了那些既定的安排也在等你。';
+  // 当前学期课程每天的最早开始与最晚结束（有课时时间轴修改必须覆盖这段，不能把课挤出显示范围）
+  function currentSemesterCourseSpan() {
+    var list = semesterCourses(currentSemester().id), minS = null, maxE = null;
+    list.forEach(function (c) {
+      var s = minuteOf(c.start), e = minuteOf(c.end);
+      if (s == null || e == null || e <= s) return;
+      if (minS == null || s < minS) minS = s;
+      if (maxE == null || e > maxE) maxE = e;
+    });
+    return minS != null ? { minS: minS, maxE: maxE, count: list.length } : null;
+  }
+  // 首页「学习时间轴」弹窗式设置：只需开始时间与结束时间
+  function openAxisModal(prefill) {
+    var sv = prefill && typeof prefill.s === 'number' ? clockText(prefill.s) : clockText(AXIS_START);
+    var ev = prefill && typeof prefill.e === 'number' ? clockText(prefill.e) : clockText(AXIS_END);
+    openModal('<h3>学习时间轴</h3><div class="sheet-sub">首页时间轴显示范围（当前 ' + clockText(AXIS_START) + '–' + clockText(AXIS_END) + '）</div>' +
+      '<form id="axis-form" class="form-stack" novalidate>' +
+      '<div class="field-row"><div class="field"><label for="sw-start">开始时间</label><input id="sw-start" type="time" value="' + sv + '"></div>' +
+      '<div class="field"><label for="sw-end">结束时间</label><input id="sw-end" type="time" value="' + ev + '"></div></div>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">保存修改</button>' +
+      '<button class="btn" type="button" data-action="close-modal">取消</button></div></form>');
+  }
+
+
+  // ------------------------------------------------------------------ 手账风日期 / 循环滚轮时间选择弹窗（替代系统原生选择框）
+  var PICKER_ITEM_H = 40, PICKER_REPEATS = 5;
+  var valuePickerState = null; // { kind:'time'|'date', targetEl, hour, minute, y, m, d }
+
+  function getPickerHost() {
+    var h = document.getElementById('pickerHost');
+    if (!h) {
+      h = document.createElement('div');
+      h.id = 'pickerHost';
+      document.body.appendChild(h);
+    }
+    return h;
+  }
+  function closeValuePicker() {
+    valuePickerState = null;
+    var h = document.getElementById('pickerHost');
+    if (h) h.innerHTML = '';
+  }
+  function shortWheelLabel(n) { return pad(n); }
+
+  function setupLoopWheel(wheelId, count, initialVal, onChange) {
+    var wheel = document.getElementById(wheelId);
+    if (!wheel) return;
+    var base = count * PICKER_ITEM_H;
+    var html = '';
+    for (var r = 0; r < PICKER_REPEATS; r++) {
+      for (var v = 0; v < count; v++) {
+        html += '<div class="wheel-item" data-i="' + (r * count + v) + '" data-v="' + v + '">' + shortWheelLabel(v) + '</div>';
+      }
+    }
+    wheel.innerHTML = html;
+    var rows = Array.prototype.slice.call(wheel.querySelectorAll('.wheel-item'));
+    var halfH = (2 * PICKER_ITEM_H) * 1.25; // 以 100px 半高归一化（5 行视窗半高 100px）
+    halfH = 100;
+    function currentVal() {
+      var idx = Math.round(wheel.scrollTop / PICKER_ITEM_H);
+      return ((idx % count) + count) % count;
+    }
+    // 圆柱曲面 + 景深计算：纯数学按行号定位，无需逐行读 getBoundingClientRect（滚动不卡）
+    function paintCylinder() {
+      var st = wheel.scrollTop;
+      var centerIdx = Math.round(st / PICKER_ITEM_H);
+      for (var i = 0; i < rows.length; i++) {
+        var norm = ((i * PICKER_ITEM_H - st) / halfH);
+        var absN = Math.abs(norm);
+        var row = rows[i];
+        if (absN > 1.45) {
+          if (row._off !== 1) { row.style.opacity = '0'; row._off = 1; }
+          continue;
+        }
+        row._off = 0;
+        // 圆柱截面：每单位法线距离对应 46° 倾角，上下弯折感明显
+        var deg = -norm * 46;
+        var scale = 1 - Math.min(0.24, absN * 0.2);
+        var op = Math.max(0.25, 1 - Math.pow(Math.min(1, absN), 1.35) * 0.72);
+        var blur = absN > 0.52 ? Math.min(1.3, (absN - 0.52) * 2.4) : 0;
+        row.style.transform = 'rotateX(' + deg.toFixed(2) + 'deg) scale(' + scale.toFixed(3) + ')';
+        row.style.opacity = op.toFixed(3);
+        row.style.filter = blur > 0.05 ? 'blur(' + blur.toFixed(2) + 'px)' : 'none';
+        if (i === centerIdx) {
+          if (!row._on) { row.classList.add('is-on'); row._on = 1; }
+        } else if (row._on) {
+          row.classList.remove('is-on'); row._on = 0;
+        }
+      }
+      onChange(currentVal());
+    }
+    wheel.scrollTop = (2 * count + Math.max(0, Math.min(count - 1, initialVal))) * PICKER_ITEM_H;
+    var timer = null, rafOn = false, rafUntil = 0;
+    function rafLoop() {
+      paintCylinder();
+      if (Date.now() < rafUntil) window.requestAnimationFrame(rafLoop);
+      else rafOn = false;
+    }
+    wheel.addEventListener('scroll', function () {
+      var st = wheel.scrollTop;
+      // 首尾区域无缝回卷到中间循环（循环滚动不停）
+      if (st < base * 0.6 || st > base * 3.4) {
+        var rel = ((st % base) + base) % base;
+        wheel.scrollTop = base + rel;
+      }
+      paintCylinder();
+      rafUntil = Date.now() + 140;
+      if (!rafOn && typeof window.requestAnimationFrame === 'function') { rafOn = true; window.requestAnimationFrame(rafLoop); }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        var idx = Math.round(wheel.scrollTop / PICKER_ITEM_H);
+        var target = idx * PICKER_ITEM_H;
+        if (Math.abs(wheel.scrollTop - target) > 0.6) wheel.scrollTop = target;
+        paintCylinder();
+      }, 125);
+    }, false);
+    wheel.addEventListener('click', function (ev) {
+      var row = ev.target && ev.target.closest ? ev.target.closest('.wheel-item') : null;
+      if (!row) return;
+      var curIdx = Math.round(wheel.scrollTop / PICKER_ITEM_H);
+      var curMod = ((curIdx % count) + count) % count;
+      var targetMod = parseInt(row.getAttribute('data-v'), 10);
+      var diff = targetMod - curMod;
+      if (diff > count / 2) diff -= count;
+      if (diff < -count / 2) diff += count;
+      var targetScroll = (curIdx + diff) * PICKER_ITEM_H;
+      if (typeof wheel.scrollTo === 'function') wheel.scrollTo({ top: targetScroll, behavior: 'smooth' });
+      else wheel.scrollTop = targetScroll;
+    });
+    paintCylinder();
+  }
+
+  function renderTimePickerHtml(initMin) {
+    var h = Math.floor(initMin / 60), m = initMin % 60;
+    valuePickerState.hour = h; valuePickerState.minute = m;
+    return '<div class="picker-backdrop" data-action="pk-backdrop"><div class="picker-sheet" role="dialog" aria-modal="true" aria-label="选择时间">' +
+      '<div class="sheet-head"><h3>选择时间</h3><button class="sheet-close" type="button" data-action="pk-cancel">取消</button></div>' +
+      '<div class="pk-preview-box"><span class="pk-preview-time" id="pk-time-preview">' + clockText(initMin) + '</span></div>' +
+      '<div class="wheel-shell">' +
+      '<div class="wheel-center-band" aria-hidden="true"></div>' +
+      '<div class="wheel-shade-top" aria-hidden="true"></div><div class="wheel-shade-bottom" aria-hidden="true"></div>' +
+      '<div class="wheel-grid">' +
+      '<div class="wheel-col-wrap"><div class="wheel-col-label">时</div><div class="wheel-col" id="pk-hour-wheel"></div></div>' +
+      '<div class="wheel-col-wrap"><div class="wheel-col-label">分</div><div class="wheel-col" id="pk-min-wheel"></div></div>' +
+      '</div></div>' +
+      '<div class="btn-row axis-warm-btns pk-btn-row">' +
+      '<button class="btn" type="button" data-action="pk-cancel">取消</button>' +
+      '<button class="btn primary" type="button" data-action="pk-confirm">确定</button></div>' +
+      '</div></div>';
+  }
+  function openTimePicker(el, initMin) {
+    valuePickerState = { kind: 'time', targetEl: el, hour: Math.floor(initMin / 60), minute: initMin % 60 };
+    getPickerHost().innerHTML = renderTimePickerHtml(initMin);
+    var st = valuePickerState;
+    setupLoopWheel('pk-hour-wheel', 24, st.hour, function (v) {
+      if (!valuePickerState) return;
+      valuePickerState.hour = v;
+      var pv = document.getElementById('pk-time-preview');
+      if (pv) pv.textContent = clockText(valuePickerState.hour * 60 + valuePickerState.minute);
+    });
+    setupLoopWheel('pk-min-wheel', 60, st.minute, function (v) {
+      if (!valuePickerState) return;
+      valuePickerState.minute = v;
+      var pv = document.getElementById('pk-time-preview');
+      if (pv) pv.textContent = clockText(valuePickerState.hour * 60 + valuePickerState.minute);
+    });
+  }
+
+  function pkCalGridHtml(y, m, selD) {
+    var now = new Date(), todayKey = dateKey(now);
+    var first = new Date(y, m, 1), lastDay = new Date(y, m + 1, 0).getDate();
+    var startOffset = (first.getDay() + 6) % 7; // 周一开头
+    var html = '<div class="pk-cal-grid pk-cal-head">' + ['一', '二', '三', '四', '五', '六', '日'].map(function (w) { return '<span>' + w + '</span>'; }).join('') + '</div><div class="pk-cal-grid">';
+    for (var b = 0; b < startOffset; b++) html += '<span></span>';
+    for (var d = 1; d <= lastDay; d++) {
+      var k = y + '-' + pad(m + 1) + '-' + pad(d);
+      var cls = 'pk-day' + (d === selD ? ' is-pick' : '') + (k === todayKey ? ' is-today' : '');
+      html += '<button class="' + cls + '" type="button" data-action="pk-day" data-d="' + d + '">' + d + '</button>';
+    }
+    return html + '</div>';
+  }
+  function openDatePicker(el, initDate) {
+    valuePickerState = { kind: 'date', targetEl: el, y: initDate.getFullYear(), m: initDate.getMonth(), d: initDate.getDate() };
+    renderDatePickerBody();
+  }
+  function renderDatePickerBody() {
+    var st = valuePickerState;
+    if (!st) return;
+    var html = '<div class="picker-backdrop" data-action="pk-backdrop"><div class="picker-sheet" role="dialog" aria-modal="true" aria-label="选择日期">' +
+      '<div class="sheet-head"><h3>选择日期</h3><button class="sheet-close" type="button" data-action="pk-cancel">取消</button></div>' +
+      '<div class="cal-bar pk-cal-bar">' +
+      '<button class="btn small pk-nav-btn" type="button" data-action="pk-month-prev" aria-label="上月">‹</button>' +
+      '<span class="pk-cal-title">' + st.y + '年' + (st.m + 1) + '月</span>' +
+      '<button class="btn small pk-nav-btn" type="button" data-action="pk-month-next" aria-label="下月">›</button>' +
+      '</div>' +
+      '<div id="pk-cal-wrap">' + pkCalGridHtml(st.y, st.m, st.d) + '</div>' +
+      '<div class="btn-row axis-warm-btns pk-btn-row">' +
+      '<button class="btn" type="button" data-action="pk-today">今天</button>' +
+      '<button class="btn primary" type="button" data-action="pk-confirm">确定</button>' +
+      '</div></div></div>';
+    getPickerHost().innerHTML = html;
+  }
+
+  function openValuePicker(inputEl) {
+    if (!inputEl) return;
+    var kind = inputEl.getAttribute('type') === 'date' ? 'date' : 'time';
+    if (kind === 'time') {
+      var m = minuteOf(inputEl.value);
+      if (m == null) m = 9 * 60;
+      openTimePicker(inputEl, m);
+    } else {
+      var d = parseDateOnly(inputEl.value) || new Date();
+      openDatePicker(inputEl, d);
+    }
+  }
+  function commitValuePicker() {
+    var st = valuePickerState;
+    if (!st) return;
+    var el = st.targetEl, val = '';
+    if (st.kind === 'time') val = clockText(st.hour * 60 + st.minute);
+    else val = st.y + '-' + pad(st.m + 1) + '-' + pad(st.d);
+    closeValuePicker();
+    if (el) {
+      el.value = val;
+      // 同步既有表单暂存逻辑
+      if (el.getAttribute && el.getAttribute('data-draft')) {
+        if (!state.taskForm) state.taskForm = {};
+        state.taskForm[el.getAttribute('data-draft')] = val;
+      }
+      if (el.getAttribute && el.getAttribute('data-cf-field')) syncConflictInput(el);
+    }
+  }
+  // 拦截系统原生时间/日期弹窗，统一走手账风选择器
+  function isNativeDateTimeInput(el) {
+    return !!(el && el.getAttribute && (el.getAttribute('type') === 'date' || el.getAttribute('type') === 'time'));
+  }
+  var dateTimeTouch = { x: 0, y: 0, moved: false, active: false };
+  // 手指按下只记录位置不弹窗：保证在输入框上也能正常滑动页面
+  document.addEventListener('pointerdown', function (event) {
+    var el = event.target && event.target.closest ? event.target.closest('input[type="date"],input[type="time"]') : null;
+    if (!isNativeDateTimeInput(el)) { dateTimeTouch.active = false; return; }
+    dateTimeTouch.x = event.clientX || 0;
+    dateTimeTouch.y = event.clientY || 0;
+    dateTimeTouch.moved = false;
+    dateTimeTouch.active = true;
+  }, true);
+  document.addEventListener('pointermove', function (event) {
+    if (!dateTimeTouch.active || event.clientX == null) return;
+    if (Math.abs(event.clientX - dateTimeTouch.x) > 10 || Math.abs(event.clientY - dateTimeTouch.y) > 10) dateTimeTouch.moved = true;
+  }, true);
+  document.addEventListener('pointercancel', function () { dateTimeTouch.moved = true; dateTimeTouch.active = false; }, true);
+  document.addEventListener('pointerup', function () { dateTimeTouch.active = false; }, true);
+  // 只有「非滑动的点击」才弹出选择器；click 时拦截系统原生弹窗
+  document.addEventListener('click', function (event) {
+    var el = event.target && event.target.closest ? event.target.closest('input[type="date"],input[type="time"]') : null;
+    if (!isNativeDateTimeInput(el) || (el.closest && el.closest('#pickerHost'))) return;
+    if (event.preventDefault) event.preventDefault();
+    if (event.stopPropagation) event.stopPropagation();
+    if (el.blur) el.blur();
+    if (dateTimeTouch.moved) { dateTimeTouch.moved = false; return; }
+    openValuePicker(el);
+  }, true);
+
+  // 修改任务：任务内容、重要程度（有色圆点）、日期、时间
+  function openRescheduleModal(id, isCourse) {
+    if (isCourse) return;
+    var t = null;
+    loadTasks().forEach(function (x) { if (String(x.id) === String(id)) t = x; });
+    if (!t) return;
+    state.reschedId = String(id);
+    var curP = PRIORITIES.indexOf(t.priority) >= 0 ? t.priority : 'medium';
     var dl = parseDT(t.deadline) || new Date();
-    var startVal = t.start || clockText(Math.max(0, (dl.getHours() * 60 + dl.getMinutes()) - 60));
+    var startVal = t.start || clockText(Math.max(AXIS_START, (dl.getHours() * 60 + dl.getMinutes()) - 60));
     var endVal = t.end || clockText(dl.getHours() * 60 + dl.getMinutes());
-    openModal('<h3>重新安排时间</h3><div class="sheet-sub">' + esc(t.title || '') + '</div>' +
+    var pBtns = ['high', 'medium', 'low'].map(function (p) {
+      var on = p === curP;
+      return '<button class="edit-prio p-' + p + (on ? ' is-active' : '') + '" type="button" data-action="edit-prio-pick" data-priority="' + p + '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
+        '<span class="prio-dot">' + (on ? '✓' : '') + '</span><span>' + esc(PRIORITY_LABELS[p] || p) + '</span></button>';
+    }).join('');
+    openModal('<h3>修改任务</h3><div class="sheet-sub">可修改内容、重要程度、日期与时间</div>' +
       '<form id="reschedule-form" class="form-stack" novalidate>' +
-      '<div class="field"><label for="rs-date">日期</label><input id="rs-date" type="date" value="' + dateKey(dl) + '"></div>' +
-      '<div class="field-row"><div class="field"><label for="rs-start">开始</label><input id="rs-start" type="time" value="' + esc(startVal) + '"></div>' +
-      '<div class="field"><label for="rs-end">结束</label><input id="rs-end" type="time" value="' + esc(endVal) + '"></div></div>' +
-      '<div class="btn-row"><button class="btn primary" type="submit">保存新时间</button>' +
+      '<div class="field"><label for="re-title">任务内容</label><input id="re-title" type="text" maxlength="40" value="' + esc(t.title || '') + '"></div>' +
+      '<div class="field"><label>重要程度</label><input type="hidden" id="re-priority" value="' + esc(curP) + '"><div class="edit-prio-row">' + pBtns + '</div></div>' +
+      '<div class="field"><label for="re-date">日期</label><input id="re-date" type="date" value="' + dateKey(dl) + '"></div>' +
+      '<div class="field-row"><div class="field"><label for="re-start">开始时间</label><input id="re-start" type="time" value="' + esc(startVal) + '"></div>' +
+      '<div class="field"><label for="re-end">结束时间</label><input id="re-end" type="time" value="' + esc(endVal) + '"></div></div>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">保存修改</button>' +
       '<button class="btn" type="button" data-action="close-modal">取消</button></div></form>');
   }
 
@@ -3326,22 +4299,24 @@
   }
   var longPressTimer = null, longPressStart = { x: 0, y: 0 };
   window.__suppressClick = false;
+  function clearTextSelection() {
+    try { if (window.getSelection) { var sel = window.getSelection(); if (sel && sel.removeAllRanges) sel.removeAllRanges(); } } catch (e) {}
+  }
   document.addEventListener('pointerdown', function (event) {
-    var statusEl = event.target.closest ? event.target.closest('.dt-status[data-action="task-status"]') : null;
-    var titleEl = event.target.closest ? event.target.closest('.dt-block-title') : null;
+    // 首页只看不改（点圆圈仍可标记完成）；长按修改 / 删除只在日历页生效
+    if (state.page !== 'tasks') return;
+    var rowEl = event.target.closest ? event.target.closest('.task-row:not(.is-course)') : null;
     var blockEl = event.target.closest ? event.target.closest('.dt-block') : null;
-    if (!statusEl && !(titleEl && blockEl)) return;
+    if (!rowEl && (!blockEl || blockEl.getAttribute('data-course') === '1')) return;
     clearTimeout(longPressTimer);
     window.__suppressClick = false;
-    var id = statusEl ? statusEl.getAttribute('data-id') : (blockEl ? blockEl.getAttribute('data-id') : '');
-    var isCourse = statusEl ? statusEl.getAttribute('data-course') === '1' : (blockEl ? blockEl.getAttribute('data-course') === '1' : false);
-    var onTitle = !statusEl && !!titleEl;
+    var id = rowEl ? rowEl.getAttribute('data-id') : blockEl.getAttribute('data-id');
     longPressStart.x = event.clientX; longPressStart.y = event.clientY;
     longPressTimer = setTimeout(function () {
       longPressTimer = null;
       window.__suppressClick = true;
-      if (onTitle) openRescheduleModal(id, isCourse);
-      else openPriorityPicker(id, isCourse);
+      clearTextSelection();
+      openTaskActionMenu(id);
     }, 550);
   }, true);
   ['pointerup', 'pointercancel', 'pointerleave', 'pointerout'].forEach(function (evt) {
@@ -3356,9 +4331,12 @@
       clearTimeout(longPressTimer); longPressTimer = null;
     }
   }, true);
-  // 长按后阻止系统上下文菜单
+  // 长按后阻止系统上下文菜单与文本选中
   document.addEventListener('contextmenu', function (event) {
-    if (event.target.closest && event.target.closest('.dt-status')) event.preventDefault();
+    if (event.target.closest && (event.target.closest('.dt') || event.target.closest('.dt-status') || event.target.closest('.dt-block') || event.target.closest('.task-row'))) event.preventDefault();
+  });
+  document.addEventListener('selectstart', function (event) {
+    if (event.target.closest && (event.target.closest('.dt') || event.target.closest('.task-row'))) event.preventDefault();
   });
   document.addEventListener('click', function (event) {
     var el = event.target.closest ? event.target.closest('[data-action]') : null;
@@ -3415,15 +4393,29 @@
       if (bdErrs.length) { toast(bdErrs[0], 'warning'); return; }
       built.forEach(function (c) { addTask(c); });
       state.breakdown = null; state.bdForm = null;
-      state.drafts = []; state.showAddForm = false; state.page = 'tasks';
+      state.drafts = []; state.page = 'tasks';
+      closeModal();
       toast('已把 ' + built.length + ' 个子任务加入任务清单。', 'success');
       render();
       return;
     }
 
+    if (action === 'toggle-bd') {
+      // 切换前把已输入的拆解表单暂存，避免重绘丢失
+      var bg = document.getElementById('bd-goal');
+      if (bg) {
+        state.bdForm = { goal: bg.value || '', subject: (document.getElementById('bd-subject') || {}).value || SUBJECTS[0],
+          kind: (document.getElementById('bd-kind') || {}).value || 'homework', minutes: (document.getElementById('bd-minutes') || {}).value || 90,
+          date: (document.getElementById('bd-date') || {}).value || '', time: (document.getElementById('bd-time') || {}).value || '22:00' };
+      }
+      state.bdOpen = !state.bdOpen;
+      renderAddTaskModal();
+      return;
+    }
+
     if (action === 'bd-cancel') {
       state.breakdown = null; state.bdForm = null;
-      render();
+      if (state.addModalOpen) renderAddTaskModal(); else render();
       return;
     }
 
@@ -3501,6 +4493,94 @@
       changePriority(id);
       return;
     }
+    if (action === 'axis-edit') {
+      openAxisModal();
+      return;
+    }
+    if (action === 'pk-confirm') { commitValuePicker(); return; }
+    if (action === 'pk-cancel') { closeValuePicker(); return; }
+    if (action === 'pk-backdrop') { if (event.target === el) closeValuePicker(); return; }
+    if (action === 'pk-day') {
+      if (valuePickerState) { valuePickerState.d = parseInt(el.getAttribute('data-d'), 10) || 1; renderDatePickerBody(); }
+      return;
+    }
+    if (action === 'pk-month-prev' || action === 'pk-month-next') {
+      if (valuePickerState) {
+        var mNext = valuePickerState.m + (action === 'pk-month-next' ? 1 : -1), yNext = valuePickerState.y;
+        if (mNext < 0) { mNext = 11; yNext -= 1; } if (mNext > 11) { mNext = 0; yNext += 1; }
+        valuePickerState.m = mNext; valuePickerState.y = yNext;
+        renderDatePickerBody();
+      }
+      return;
+    }
+    if (action === 'pk-today') {
+      if (valuePickerState) {
+        var tNow = new Date();
+        valuePickerState.y = tNow.getFullYear(); valuePickerState.m = tNow.getMonth(); valuePickerState.d = tNow.getDate();
+        renderDatePickerBody();
+      }
+      return;
+    }
+    if (action === 'axis-back-from-course') {
+      // 课程位置修改失败后点「我知道了」→ 回到修改时间轴弹窗并保留刚才输入的值供修改，时间轴仍未变
+      var pendBack = state.pendingAxisWindow;
+      closeModal();
+      openAxisModal(pendBack);
+      return;
+    }
+    if (action === 'axis-reedit-pending') {
+      // 重新安排：回到修改时间轴弹窗并预填刚才输入的时间，时间轴保持原样不动
+      var pendRe = state.pendingAxisWindow;
+      closeModal();
+      openAxisModal(pendRe);
+      return;
+    }
+    if (action === 'axis-apply-pending') {
+      // 我知道了：按刚设定的时间正式更新时间轴
+      var pendOk = state.pendingAxisWindow;
+      if (pendOk) {
+        writeStore(AXIS_STORE_KEY, { s: pendOk.s, e: pendOk.e });
+        setAxisWindow(pendOk.s, pendOk.e);
+      }
+      closeModal();
+      renderKeepScroll();
+      if (pendOk) toast('时间轴范围已设为 ' + clockText(pendOk.s) + '–' + clockText(pendOk.e) + '。', 'success');
+      return;
+    }
+    if (action === 'conflict-show-detail') {
+      renderConflictDetailModal();
+      return;
+    }
+    if (action === 'conflict-toggle') {
+      if (state.conflictFlow) {
+        var kf = el.getAttribute('data-key');
+        state.conflictFlow.expanded = state.conflictFlow.expanded === kf ? null : kf;
+        renderConflictDetailModal();
+      }
+      return;
+    }
+    if (action === 'conflict-apply') {
+      applyConflictFlow();
+      return;
+    }
+    if (action === 'edit-task') {
+      openRescheduleModal(id, false);
+      return;
+    }
+    if (action === 'edit-prio-pick') {
+      var ep = el.getAttribute('data-priority');
+      if (PRIORITIES.indexOf(ep) < 0) return;
+      var epIn = document.getElementById('re-priority');
+      if (epIn) epIn.value = ep;
+      $$('.edit-prio', modalHost).forEach(function (b) {
+        var on = b.getAttribute('data-priority') === ep;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        var dot = b.querySelector('.prio-dot');
+        if (dot) dot.textContent = on ? '✓' : '';
+      });
+      return;
+    }
 
     if (action === 'task-status') {
       // 长按后同一手势抬手的 click 不当作完成切换
@@ -3519,21 +4599,16 @@
       return;
     }
 
-    if (action === 'toggle-add') { state.showAddForm = !state.showAddForm; render(); return; }
+    if (action === 'toggle-add') { state.drafts = []; state.taskForm = null; state.nlDraft = ''; state.showAddForm = false; openAddTaskModal(); return; }
 
-    if (action === 'goto-add') { state.page = 'tasks'; state.showAddForm = true; render(); return; }
+    if (action === 'goto-add') { state.page = 'tasks'; state.showAddForm = false; render(); openAddTaskModal(); return; }
+    if (action === 'open-course-fetch') { openCourseFetchModal(); return; }
     if (action === 'task-form-clear') {
-      state.drafts = []; state.taskForm = null; state.showAddForm = false;
+      state.drafts = []; state.taskForm = null; state.nlDraft = '';
       toast('已清空刚才填写的内容。');
-      render();
+      if (state.addModalOpen) renderAddTaskModal(); else render();
       return;
     }
-    if (action === 'copy-conflict-text') {
-      copyToClipboard(state.conflictText || '');
-      toast('已复制，可直接粘贴给 AI 重新安排任务时间。', 'success');
-      return;
-    }
-
     if (action === 'set-priority') {
       applyPriority(el.getAttribute('data-id'), el.getAttribute('data-priority'), el.getAttribute('data-course') === '1');
       return;
@@ -3542,7 +4617,7 @@
       deleteTask(id);
       closeModal();
       toast('已删除任务。');
-      if (state.page === 'tasks') refreshTaskView(); else render();
+      renderKeepScroll();
       return;
     }
     if (action === 'clear-key') {
@@ -3572,7 +4647,7 @@
       state.coursePreview = null;
       state.courseBusy = useUrl ? '正在抓取并识别课程…' : '正在识别课程…';
       state.courseInputLabel = useUrl ? ('从网址抓取的网页文本：' + state.courseUrl) : '用户粘贴的课表文字';
-      render();
+      if (state.courseModalOpen) renderCourseFetchModal(); else render();
       showAiMask('AI 正在抓取并识别课程信息…');
       var job = useUrl
         ? getTextUrl(state.courseUrl, getSettings().timeoutMs || 15000).then(function (html) {
@@ -3585,7 +4660,8 @@
         state.courseBusy = '';
         hideAiMask();
         if (res.courses && res.courses.length) {
-          state.coursePreview = res; if (res.message) toast(res.message, 'info'); render();
+          state.coursePreview = res; if (res.message) toast(res.message, 'info');
+          if (state.courseModalOpen) renderCourseFetchModal(); else render();
           setTimeout(function () {
             var box = document.querySelector('.course-preview');
             if (box && box.scrollIntoView) { try { box.scrollIntoView({ block: 'center' }); } catch (e) {} }
@@ -3593,10 +4669,10 @@
         }
         else if (useUrl && res.message === LOGIN_PAGE_MESSAGE && window.AndroidBridge && window.AndroidBridge.openCourseLogin) {
           toast('需要登录：已打开应用内教务页，登录进入课表后点「抓取当前页」。', 'info');
-          render();
+          if (state.courseModalOpen) renderCourseFetchModal(); else render();
           window.AndroidBridge.openCourseLogin(state.courseUrl);
         }
-        else { toast(res.message || '没有识别到课程。', 'warning'); render(); }
+        else { toast(res.message || '没有识别到课程。', 'warning'); if (state.courseModalOpen) renderCourseFetchModal(); else render(); }
       }).catch(function (err) {
         state.courseBusy = '';
         hideAiMask();
@@ -3607,7 +4683,7 @@
         else if (err === 'empty') msg = '网页内容为空（可能需要登录或由脚本动态渲染）。请把课表文字复制到下面再提取。';
         else if (typeof err === 'string' && err.indexOf('http:') === 0) msg = '网页返回错误（HTTP ' + err.slice(5) + '），无法抓取。请确认网址能正常打开。';
         toast(msg, 'warning');
-        render();
+        if (state.courseModalOpen) renderCourseFetchModal(); else render();
       });
       return;
     }
@@ -3628,21 +4704,16 @@
       var tagged = normalizeCourses(prevCourses, periodTimes).map(function (c) { return copyCourse(c, sid); });
       var merged = normalizeCourses(mine.concat(tagged), periodTimes);
       saveCourses(others.concat(merged));
-      // 课程优先级最高：与课程时段冲突的任务被挤掉
+      // 不再静默删除原有任务或弹出「复制文字」框：保留任务，由用户在日历长按通过「修改任务」自行调整
       var conflicts = courseTaskConflicts(merged, loadTasks(), sem.startDate);
-      if (conflicts.length) {
-        var killed = {};
-        conflicts.forEach(function (c) { killed[String(c.id)] = 1; });
-        saveTasks(loadTasks().filter(function (t) { return !killed[String(t.id)]; }));
-      }
       state.coursePreview = null;
+      closeModal();
       toast('已导入 ' + prevCourses.length + ' 节课程到学期「' + sem.name + '」，该学期共 ' + merged.length + ' 节。' +
-        (conflicts.length ? ' 已移出 ' + conflicts.length + ' 个与课程冲突的任务。' : ''), 'success');
+        (conflicts.length ? ' 有 ' + conflicts.length + ' 个原有任务与课程时间重叠，可长按任务自行调整。' : ''), 'success');
       render();
-      if (conflicts.length) showConflictModal(conflicts);
       return;
     }
-    if (action === 'course-discard') { state.coursePreview = null; render(); return; }
+    if (action === 'course-discard') { state.coursePreview = null; if (state.courseModalOpen) renderCourseFetchModal(); else render(); return; }
     if (action === 'course-clear') {
       var csem = currentSemester();
       openModal('<h3>清空当前学期课程？</h3><div class="sheet-sub">将移除学期「' + esc(csem.name) + '」名下的全部课程，不影响其他学期与任务。</div><div class="btn-row"><button class="btn danger" type="button" data-action="confirm-course-clear">确认清空</button><button class="btn" type="button" data-action="close-modal">取消</button></div>');
@@ -3664,7 +4735,7 @@
     if (action === 'timetable-regenerate') {
       syncTimetableDraftFromDom();
       state.timetableDraft = regenerateTimetable(state.timetableDraft);
-      state.timetableErrors = []; renderKeepScroll(); toast('已按当前上课 / 课间时长重排各节时间。'); return;
+      state.timetableErrors = []; refreshCourseSettingsView(); toast('已按当前上课 / 课间时长重排各节时间。'); return;
     }
     if (action === 'tt-count-dec' || action === 'tt-count-inc') {
       syncTimetableDraftFromDom();
@@ -3677,12 +4748,12 @@
           ttInt(td.break_minutes, 10, TIMETABLE_BREAK_RANGE[0], TIMETABLE_BREAK_RANGE[1]));
         state.timetableErrors = [];
       }
-      renderKeepScroll(); return;
+      refreshCourseSettingsView(); return;
     }
     if (action === 'timetable-save') {
       syncTimetableDraftFromDom();
       var terr = validateTimetable(state.timetableDraft);
-      if (terr.length) { state.timetableErrors = terr; renderKeepScroll(); toast(terr[0], 'warning'); return; }
+      if (terr.length) { state.timetableErrors = terr; refreshCourseSettingsView(); toast(terr[0], 'warning'); return; }
       var oldTt = loadTimetable(), oldPeriods = timetablePeriods(oldTt), newPeriods = timetablePeriods(state.timetableDraft);
       var beforeCourses = loadCourses();
       var savedTt = saveTimetable(state.timetableDraft);
@@ -3694,10 +4765,12 @@
         });
         writeStore(KEYS.courses, normalizeCourses(afterCourses, newPeriods));
       }
-      state.courseTimetableOpen = false; state.timetableDraft = null; state.timetableErrors = [];
+      state.courseTimetableOpen = false; state.timetableErrors = [];
+      state.timetableDraft = state.courseSettingsModalOpen ? loadTimetable() : null;
       toast('已保存时间表「' + savedTt.name + '」，共 ' + timetablePeriods(savedTt).length + ' 节课。' +
         (changedCourses ? '已同步更新 ' + changedCourses + ' 节课程时间。' : ''), 'success');
-      render(); window.scrollTo(0, 0); return;
+      if (state.courseSettingsModalOpen) { render(); renderCourseSettingsModal(); } else { render(); window.scrollTo(0, 0); }
+      return;
     }
     if (action === 'course-week-prev' || action === 'course-week-next') {
       var semW = currentSemester(), infoW = weekInfo(semW.startDate, new Date());
@@ -3707,29 +4780,29 @@
       var selW = state.courseWeek == null ? curW : (parseInt(state.courseWeek, 10) || curW);
       selW = Math.max(1, Math.min(wmax, selW + (action === 'course-week-next' ? 1 : -1)));
       state.courseWeek = selW === curW ? null : selW;
-      render(); window.scrollTo(0, 0); return;
+      renderKeepScroll(); return;
     }
-    if (action === 'course-week-today') { state.courseWeek = null; render(); window.scrollTo(0, 0); return; }
-    if (action === 'semester-open') { openSemesterModal(false); return; }
-    if (action === 'course-settings') {
-      openModal('<h3>课程设置</h3>' +
-        '<div class="btn-row"><button class="btn" type="button" data-action="settings-timetable">上课时间</button>' +
-        '<button class="btn" type="button" data-action="settings-semester">学期管理</button>' +
-        '<button class="btn" type="button" data-action="close-modal">关闭</button></div>');
+    if (action === 'course-week-today') { state.courseWeek = null; renderKeepScroll(); return; }
+    if (action === 'course-week-num') {
+      // 双击 / 双击触摸周数 → 回到本周（360ms 内两次点击）
+      var nowTap = Date.now(), lastTap = parseInt(state.weekNumTapAt, 10) || 0;
+      if (nowTap - lastTap <= 360) {
+        state.weekNumTapAt = 0;
+        state.courseWeek = null;
+        renderKeepScroll();
+      } else {
+        state.weekNumTapAt = nowTap;
+      }
       return;
     }
-    if (action === 'settings-timetable') {
-      closeModal();
-      state.timetableDraft = loadTimetable(); state.timetableErrors = []; state.courseTimetableOpen = true;
-      render(); return;
-    }
-    if (action === 'settings-semester') {
-      closeModal();
-      openSemesterModal(false);
+    if (action === 'semester-open') { openSemesterModal(false); return; }
+    if (action === 'course-settings' || action === 'settings-timetable' || action === 'settings-semester') {
+      openCourseSettingsModal();
       return;
     }
     if (action === 'semester-delete-cancel') { openSemesterModal(false); return; }
     if (action === 'semester-delete') {
+      closeModal();
       openSemesterModal(true);
       return;
     }
@@ -3743,27 +4816,24 @@
       closeModal(); toast('已删除学期「' + cur.name + '」。', 'success'); render(); return;
     }
     if (action === 'clear-data') {
-      openModal('<h3>清空本机数据？</h3><div class="sheet-sub">将清空本机的全部任务、可支配时段、课程表与学期；AI 设置与上课时间表会保留。此操作不可撤销。</div>' +
-        '<div class="btn-row"><button class="btn danger" type="button" data-action="confirm-clear">确认清空</button>' +
-        '<button class="btn" type="button" data-action="close-modal">取消</button></div>');
+      // 执行前必须先弹窗确认：点「确定」才执行删除，点「取消」仅关闭弹窗不动数据
+      openModal('<h3>删除确认</h3>' +
+        '<div class="axis-warm-msg">确定要删除本机数据吗？将清空全部任务、可支配时段、课程表与学期，删除后无法恢复（AI 设置与上课时间表会保留）。</div>' +
+        '<div class="btn-row axis-warm-btns"><button class="btn" type="button" data-action="close-modal">取消</button>' +
+        '<button class="btn primary" type="button" data-action="confirm-clear">确定</button></div>');
       return;
     }
     if (action === 'confirm-clear') {
       writeStore(KEYS.tasks, []);
       writeStore(KEYS.slots, []);
       writeStore(KEYS.courses, []);
+      writeStore(KEYS.courseStates, {});
       writeStore(KEYS.semesters, null);
       savePlanObj(null);
       state.drafts = [];
       state.coursePreview = null;
       closeModal();
       toast('已清空全部任务、可支配时段、课程表与学期。', 'success');
-      render();
-      return;
-    }
-    if (action === 'slot-delete') {
-      saveSlots(loadSlots().filter(function (x) { return String(x.id) !== String(id); }));
-      toast('已删除该可支配时段。');
       render();
       return;
     }
@@ -3780,16 +4850,30 @@
       if (String(text).trim().length < 2) { toast('先写一句话，例如：明天下午三点前交英语作文，大概 40 分钟', 'warning'); return; }
       if (state.busy === 'parse') return;
       state.busy = 'parse';
+      state.nlDraft = text;
       el.disabled = true;
       el.textContent = '解析中…';
       showAiMask('AI 正在解析并计算时间…');
       aiParseTaskText(text).then(function (res) {
         state.busy = '';
         hideAiMask();
-        if (!res.ok) { toast(res.message || '没看懂，请换个说法。', 'warning'); render(); return; }
+        if (!res.ok) { toast(res.message || '没看懂，请换个说法。', 'warning'); if (state.addModalOpen) renderAddTaskModal(); else render(); return; }
         var drafts = res.drafts && res.drafts.length ? res.drafts : (res.draft ? [res.draft] : []);
         var nowP = nowDT();
         var existing = loadTasks();
+        if (res.recurring) {
+          var r0s = drafts[0] && minuteOf(drafts[0].start), r0e = drafts[0] && minuteOf(drafts[0].end);
+          if (r0s != null && r0e != null && !taskInStudyWindow(String(drafts[0].deadline || '').slice(0, 10), r0s, r0e)) {
+            state.addError = studyWindowErrMsg();
+            toast(state.addError, 'warning');
+            render();
+            if (state.addModalOpen) renderAddTaskModal();
+            return;
+          }
+          state.addError = '';
+          saveRecurringDrafts(res, drafts, existing, nowP);
+          return;
+        }
         var cleanedList = [], errs = [];
         for (var di = 0; di < drafts.length; di++) {
           var d = drafts[di];
@@ -3806,41 +4890,24 @@
             var ws = minuteOf(wt.start), we = minuteOf(wt.end);
             if (ws !== null && we !== null && we > ws && !taskInStudyWindow(wt.deadline.slice(0, 10), ws, we)) {
               errs.push((cleanedList.length > 1 ? '任务 ' + (wi + 1) + '：' : '') +
-                '该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。');
+                studyWindowErrMsg());
             }
           }
         }
-        if (!errs.length) {
-          var semParse = currentSemester();
-          var parseCourses = semesterCourses(semParse.id);
-          for (var ci2 = 0; ci2 < cleanedList.length; ci2++) {
-            var ct = cleanedList[ci2];
-            var cs2 = minuteOf(ct.start), ce2 = minuteOf(ct.end);
-            if (cs2 === null || ce2 === null || ce2 <= cs2) continue;
-            var cnote = taskCourseConflict(parseCourses, semParse.startDate, ct.deadline.slice(0, 10), cs2, ce2);
-            if (cnote) errs.push((cleanedList.length > 1 ? '任务 ' + (ci2 + 1) + '：' : '') + cnote);
-          }
-        }
-        if (!errs.length) {
-          for (var ci = 0; ci < cleanedList.length; ci++) {
-            var cf = findSlotConflict(cleanedList[ci], [], cleanedList.slice(0, ci));
-            if (cf) errs.push((cleanedList.length > 1 ? '任务 ' + (ci + 1) + '：' : '') + slotConflictMessage(cleanedList[ci].deadline.slice(0, 10), cf));
-          }
-        }
-        if (!errs.length) {
-          for (var ce = 0; ce < cleanedList.length; ce++) {
-            var cf2 = findSlotConflict(cleanedList[ce], existing);
-            if (cf2) errs.push(slotConflictMessage(cleanedList[ce].deadline.slice(0, 10), cf2));
-          }
-        }
         if (errs.length) {
-          state.drafts = drafts; state.page = 'tasks'; state.showAddForm = true;
+          state.drafts = drafts; state.page = 'tasks'; state.showAddForm = false;
+          state.addError = errs[0];
           toast(errs[0], 'warning');
           render();
+          if (state.addModalOpen) renderAddTaskModal();
           return;
         }
+        state.addError = '';
+        var cfNl = collectNewBatchConflicts(cleanedList);
+        if (cfNl.has) { startConflictFlow(cleanedList, cfNl.existing, cfNl.courses, 'add', null); return; }
         var created = cleanedList.map(function (c) { return addTask(c); });
-        state.drafts = []; state.showAddForm = false; state.page = 'tasks';
+        closeModal();
+        state.drafts = []; state.nlDraft = ''; state.showAddForm = false; state.page = 'tasks';
         var first = created.slice().sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; })[0];
         if (first && first.deadline) {
           var dlNew = parseDT(first.deadline);
@@ -3852,52 +4919,12 @@
       });
       return;
     }
-    if (action === 'plan-generate') {
-      if (state.busy === 'plan') return;
-      state.busy = 'plan';
-      el.disabled = true;
-      el.textContent = '正在排程…';
-      var now = nowDT();
-      var prefs = loadPrefs();
-      var studyIn = parseInt((document.getElementById('plan-study') || {}).value, 10);
-      var restIn = parseInt((document.getElementById('plan-rest') || {}).value, 10);
-      if (studyIn >= 10) {
-        prefs = { study: studyIn, rest: restIn >= 0 ? restIn : prefs.rest };
-        savePrefs(prefs.study, prefs.rest);
-      }
-      var semPlan = currentSemester();
-      showAiMask('AI 正在计算时间并生成计划…');
-      aiPlanSchedule(loadTasks(), loadSlots(), now, state.horizon, prefs.study, prefs.rest, semesterCourses(semPlan.id), semPlan.startDate).then(function (result) {
-        state.busy = '';
-        hideAiMask();
-        var plan = {
-          createdAt: fmtDT(new Date()), mode: result.mode || 'rule', horizonDays: result.horizonDays || state.horizon,
-          summary: result.summary || '', blocks: result.blocks || [], warnings: result.warnings || [],
-          fallbackReason: result.fallbackReason || '', fallbackMessage: result.fallbackMessage || '',
-          studyMinutes: result.studyMinutes || prefs.study, restMinutes: result.restMinutes || prefs.rest
-        };
-        if (result.mode === 'empty') {
-          toast('没有未完成的任务，无需排程。', 'warning');
-          render();
-          return;
-        }
-        if (result.mode !== 'ai' && result.fallbackMessage) plan.summary = String(result.fallbackMessage);
-        savePlanObj(plan);
-        if (result.mode === 'ai') toast('AI 排程完成：' + plan.blocks.length + ' 个学习块，共 ' + fmtMin(result.scheduledMinutes || 0) + '。', 'success');
-        render();
-      }).catch(function () {
-        state.busy = '';
-        hideAiMask();
-        toast('生成计划失败，请稍后重试。', 'warning');
-        render();
-      });
-      return;
-    }
   });
 
   document.addEventListener('input', function (event) {
     var el = event.target;
     if (!el || !el.getAttribute) return;
+    if (el.getAttribute('data-cf-field')) { syncConflictInput(el); return; }
     var key = el.getAttribute('data-draft');
     if (!key) return;
     if (!state.taskForm) state.taskForm = {};
@@ -3906,6 +4933,7 @@
 
   document.addEventListener('change', function (event) {
     var el = event.target;
+    if (el && el.getAttribute && el.getAttribute('data-cf-field')) { syncConflictInput(el); return; }
     if (el && el.getAttribute && el.getAttribute('data-action') === 'timer-pick') {
       var id = el.getAttribute('data-id');
       var picked = (state.timerPick || []).map(String);
@@ -3914,12 +4942,6 @@
       if (!el.checked && idx >= 0) picked.splice(idx, 1);
       state.timerPick = picked;
       return;
-    }
-    if (el && el.id === 'course-week-select') {
-      var w = parseInt(el.value, 10) || 1, sem = currentSemester(), info = weekInfo(sem.startDate, new Date());
-      var cur = Math.max(1, parseInt(info.week, 10) || 1);
-      state.courseWeek = w === cur ? null : w;
-      render(); window.scrollTo(0, 0);
     }
   });
 
@@ -3950,16 +4972,16 @@
       }
       state.bdForm = { goal: goal, subject: subject, kind: kind, minutes: minutes, date: bdate, time: btime };
       state.busy = 'breakdown';
-      state.page = 'tasks'; state.showAddForm = true;
-      render();
+      state.bdOpen = true;
+      renderAddTaskModal();
       aiBreakdown(goal, minutes, kind).then(function (res) {
         state.busy = '';
         state.breakdown = {
           goal: goal, subject: subject, kind: kind, totalMinutes: Math.max(30, Math.min(480, minutes)),
           deadline: fmtDT(dlDt), mode: res.mode, fallbackMessage: res.fallbackMessage || '', subtasks: res.subtasks || []
         };
-        state.page = 'tasks'; state.showAddForm = true;
-        render();
+        state.bdOpen = true;
+        if (state.addModalOpen) renderAddTaskModal();
         var bdEl = document.querySelector('.bd-wrap');
         if (bdEl && bdEl.scrollIntoView) {
           try { bdEl.scrollIntoView({ block: 'start' }); window.scrollBy(0, -96); } catch (e) {}
@@ -3985,13 +5007,7 @@
         }
         var dayKey2 = readVal('tf-date') || dateKey(new Date());
         if (!taskInStudyWindow(dayKey2, sm2, em2)) {
-          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + '该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。');
-          continue;
-        }
-        var semNow = currentSemester();
-        var courseNote = taskCourseConflict(semesterCourses(semNow.id), semNow.startDate, dayKey2, sm2, em2);
-        if (courseNote) {
-          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + courseNote);
+          errs.push((multi ? '任务 ' + (di + 1) + '：' : '') + studyWindowErrMsg());
           continue;
         }
         var result = validateTaskInput({
@@ -4006,26 +5022,20 @@
           cleanedList.push(result.cleaned);
         }
       }
-      for (var k = 0; k < cleanedList.length; k++) {
-        var cfm = findSlotConflict(cleanedList[k], [], cleanedList.slice(0, k));
-        if (cfm) errs.push((cleanedList.length > 1 ? '任务 ' + (k + 1) + '：' : '') + slotConflictMessage(cleanedList[k].deadline.slice(0, 10), cfm));
-      }
-      if (!errs.length) {
-        var existingTasks = loadTasks();
-        for (var m = 0; m < cleanedList.length; m++) {
-          var cfm2 = findSlotConflict(cleanedList[m], existingTasks);
-          if (cfm2) errs.push(slotConflictMessage(cleanedList[m].deadline.slice(0, 10), cfm2));
-        }
-      }
       var errBox = document.getElementById('task-form-error');
       if (errs.length) {
-        if (errBox) errBox.innerHTML = '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
-          errs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+        if (errBox) errBox.innerHTML = '<div class="form-error modal-outwin-box"><strong>添加失败</strong><div class="outwin-msg">' +
+          errs.map(function (e) { return esc(e); }).join('<br>') + '</div></div>';
         return;
       }
+      state.addError = '';
+      var cfBatch = collectNewBatchConflicts(cleanedList);
+      if (cfBatch.has) { startConflictFlow(cleanedList, cfBatch.existing, cfBatch.courses, 'add', null); return; }
       var createdList = cleanedList.map(function (c) { return addTask(c); });
+      closeModal();
       state.drafts = [];
       state.taskForm = null;
+      state.nlDraft = '';
       state.showAddForm = false;
       var first = createdList.slice().sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; })[0];
       if (first && first.deadline) {
@@ -4039,69 +5049,75 @@
       return;
     }
 
-    if (form.id === 'reschedule-form') {
-      var rsDate = String((document.getElementById('rs-date') || {}).value || '').slice(0, 10);
-      var rsS = String((document.getElementById('rs-start') || {}).value || '');
-      var rsE = String((document.getElementById('rs-end') || {}).value || '');
-      var rsSm = minuteOf(rsS), rsEm = minuteOf(rsE);
-      if (!rsDate || rsSm === null || rsEm === null || rsEm <= rsSm) { toast('请选择有效的日期与时间段。', 'warning'); return; }
-      if (!taskInStudyWindow(rsDate, rsSm, rsEm)) {
-        toast('该时间段不在学习时间轴内。休息时间不要安排计划哦，注意劳逸结合。', 'warning');
+    if (form.id === 'axis-form') {
+      var asS = String((document.getElementById('sw-start') || {}).value || '');
+      var asE = String((document.getElementById('sw-end') || {}).value || '');
+      var asm = minuteOf(asS), aem = minuteOf(asE);
+      if (asm === null || aem === null || aem <= asm || aem - asm < 30) {
+        toast('修改失败：结束时间需要晚于开始时间（时段至少间隔 30 分钟）。', 'warning');
         return;
       }
-      var semRs = currentSemester();
-      var rsNote = taskCourseConflict(semesterCourses(semRs.id), semRs.startDate, rsDate, rsSm, rsEm);
-      if (rsNote) { toast(rsNote, 'warning'); return; }
-      var rsTitle = '', rsChanged = false;
-      var rsList = loadTasks();
-      rsList.forEach(function (x) {
-        if (String(x.id) === String(state.reschedId)) {
-          x.start = rsS; x.end = rsE;
-          x.deadline = rsDate + ' ' + rsE;
-          x.minutes = Math.max(10, Math.min(480, rsEm - rsSm));
-          rsTitle = x.title || '';
-          rsChanged = true;
-        }
-      });
-      if (rsChanged) saveTasks(rsList);
-      closeModal();
-      toast('已把「' + rsTitle + '」重新安排到 ' + rsDate + ' ' + rsS + '–' + rsE + '。', 'success');
-      renderKeepScroll();
+      // 课程位置保护：若本学期有课，时间轴必须覆盖课程最早开始与最晚结束，否则判定修改失败且不更新时间轴
+      var courseSpan = currentSemesterCourseSpan();
+      if (courseSpan && (asm > courseSpan.minS || aem < courseSpan.maxE)) {
+        state.pendingAxisWindow = { s: asm, e: aem };
+        openModal('<h3>修改失败</h3>' +
+          '<div class="axis-warm-msg">' + esc(COURSE_SQUEEZE_TEXT) + '</div>' +
+          '<p class="hint course-span-hint">本学期课程时间为 ' + clockText(courseSpan.minS) + '–' + clockText(courseSpan.maxE) + '，时间轴起止需覆盖这段课程时间。</p>' +
+          '<div class="btn-row"><button class="btn primary block" type="button" data-action="axis-back-from-course">我知道了</button></div>');
+        return;
+      }
+      // 开始早于 06:00 或结束晚于 23:00 时先只暂存并提醒，点按钮后才决定是否更新或返回修改
+      if (asm < 6 * 60 || aem > 23 * 60) {
+        state.pendingAxisWindow = { s: asm, e: aem };
+        openModal('<h3>给自己留一点温柔</h3>' +
+          '<div class="axis-warm-msg">别把自己熬成一盏燃尽的灯，你要的是慢慢发光，不是拼命烧完自己。</div>' +
+          '<div class="btn-row axis-warm-btns"><button class="btn" type="button" data-action="axis-reedit-pending">重新安排</button>' +
+          '<button class="btn primary" type="button" data-action="axis-apply-pending">我知道了</button></div>');
+      } else {
+        state.pendingAxisWindow = null;
+        writeStore(AXIS_STORE_KEY, { s: asm, e: aem });
+        setAxisWindow(asm, aem);
+        closeModal();
+        toast('时间轴范围已设为 ' + clockText(asm) + '–' + clockText(aem) + '。', 'success');
+        renderKeepScroll();
+      }
       return;
     }
 
-    if (form.id === 'slot-form') {
-      var day = parseInt((document.getElementById('sl-day') || {}).value, 10);
-      var start = (document.getElementById('sl-start') || {}).value || '';
-      var end = (document.getElementById('sl-end') || {}).value || '';
-      var errs = [];
-      var sm = minuteOf(start), em = minuteOf(end);
-      if (!(day >= 0 && day <= 6)) errs.push('请选择星期。');
-      if (sm === null) errs.push('请填写开始时间（HH:MM）。');
-      if (em === null) errs.push('请填写结束时间（HH:MM）。');
-      if (sm !== null && em !== null) {
-        if (em <= sm) errs.push('结束时间需要晚于开始时间。');
-        else if (em - sm < 20) errs.push('单个时段至少 20 分钟。');
-      }
-      if (!errs.length) {
-        var overlap = loadSlots().some(function (s) {
-          if (parseInt(s.weekday, 10) !== day) return false;
-          var s1 = minuteOf(s.start), e1 = minuteOf(s.end);
-          return s1 !== null && e1 !== null && sm < e1 && s1 < em;
-        });
-        if (overlap) errs.push(WEEKDAYS[day] + ' 的 ' + clockText(sm) + '–' + clockText(em) + ' 与已有可支配时段重叠，未添加。');
-      }
-      var slotErr = document.getElementById('slot-form-error');
-      if (errs.length) {
-        if (slotErr) slotErr.innerHTML = '<div class="form-error"><strong>请修正以下问题：</strong><ul>' +
-          errs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul></div>';
+    if (form.id === 'reschedule-form') {
+      var rsDate = String((document.getElementById('re-date') || {}).value || '').slice(0, 10);
+      var rsS = String((document.getElementById('re-start') || {}).value || '');
+      var rsE = String((document.getElementById('re-end') || {}).value || '');
+      var rsNewTitle = String((document.getElementById('re-title') || {}).value || '').replace(/\s+/g, ' ').trim();
+      var rsPrio = String((document.getElementById('re-priority') || {}).value || 'medium');
+      if (PRIORITIES.indexOf(rsPrio) < 0) rsPrio = 'medium';
+      var editId = String(state.reschedId || '');
+      var rsSm = minuteOf(rsS), rsEm = minuteOf(rsE);
+      if (!rsDate || rsSm === null || rsEm === null || rsEm <= rsSm) { toast('请选择有效的日期与时间段。', 'warning'); return; }
+      if (rsNewTitle.length < 2 || rsNewTitle.length > 40) { toast('任务内容需为 2–40 个字。', 'warning'); return; }
+      if (!taskInStudyWindow(rsDate, rsSm, rsEm)) { toast(studyWindowErrMsg('保存失败：'), 'warning'); return; }
+      var rsList = loadTasks(), targetTask = null;
+      rsList.forEach(function (x) { if (String(x.id) === editId) targetTask = x; });
+      if (!targetTask) { closeModal(); return; }
+      var rsFc = findTaskConflicts({ start: rsS, end: rsE, deadline: rsDate + ' ' + rsE }, editId);
+      if (rsFc.tasks.length || rsFc.courses.length) {
+        var pendItem = clonePlain(targetTask);
+        pendItem.title = rsNewTitle; pendItem.priority = rsPrio;
+        pendItem.start = rsS; pendItem.end = rsE; pendItem.deadline = rsDate + ' ' + rsE;
+        pendItem.minutes = Math.max(10, Math.min(480, rsEm - rsSm));
+        startConflictFlow([pendItem], rsFc.tasks, rsFc.courses, 'edit', editId);
         return;
       }
-      var slots = loadSlots();
-      slots.push({ id: nextId(slots), weekday: day, start: clockText(sm), end: clockText(em) });
-      saveSlots(slots);
-      toast('已添加可支配时段：' + WEEKDAYS[day] + ' ' + clockText(sm) + '–' + clockText(em) + '。', 'success');
-      render();
+      targetTask.title = rsNewTitle;
+      targetTask.priority = rsPrio;
+      targetTask.start = clockText(rsSm); targetTask.end = clockText(rsEm);
+      targetTask.deadline = rsDate + ' ' + clockText(rsEm);
+      targetTask.minutes = Math.max(10, Math.min(480, rsEm - rsSm));
+      saveTasks(rsList);
+      closeModal();
+      toast('已更新「' + rsNewTitle + '」为 ' + rsDate + ' ' + clockText(rsSm) + '–' + clockText(rsEm) + '。', 'success');
+      renderKeepScroll();
       return;
     }
 
@@ -4112,10 +5128,11 @@
         saveSemesters({ currentId: pick, list: st2.list });
         var chosen = currentSemester();
         state.courseWeek = null;
-        closeModal();
+        var fromCs = state.courseSettingsModalOpen; closeModal();
         toast('已切换到学期「' + chosen.name + '」。', 'success');
       }
       render();
+      if (fromCs) openCourseSettingsModal();
       return;
     }
     if (form.id === 'semester-new-form') {
@@ -4126,9 +5143,10 @@
       st3.list.push(fresh);
       saveSemesters({ currentId: fresh.id, list: st3.list });
       state.courseWeek = null;
-      closeModal();
+      var fromCs = state.courseSettingsModalOpen; closeModal();
       toast('已创建学期「' + fresh.name + '」（第 1 周从 ' + fresh.startDate + ' 开始）并切换到该学期。', 'success');
       render();
+      if (fromCs) openCourseSettingsModal();
       return;
     }
     if (form.id === 'semester-edit-form') {
@@ -4138,9 +5156,10 @@
       estore.list = estore.list.map(function (s) { return s.id === ecur.id ? { id: s.id, name: enm, startDate: esd } : s; });
       saveSemesters(estore);
       state.courseWeek = null;
-      closeModal();
+      var fromCs = state.courseSettingsModalOpen; closeModal();
       toast('已更新学期「' + enm + '」。', 'success');
       render();
+      if (fromCs) openCourseSettingsModal();
       return;
     }
     if (form.id === 'settings-form') {
@@ -4149,7 +5168,7 @@
       var model = ((document.getElementById('set-model') || {}).value || '').trim() || 'deepseek-chat';
       var timeoutSec = Number((document.getElementById('set-timeout') || {}).value) || 25;
       saveSettings({ deepseekKey: key, base: base.replace(/\/+$/, ''), model: model, timeoutMs: Math.max(8000, Math.min(60000, timeoutSec * 1000)) });
-      toast(key ? 'AI 设置已保存：将以 DeepSeek 为主路径。' : 'AI 设置已保存：当前为本地规则模式。', 'success');
+      toast(key ? 'AI 设置已保存：当前模型 ' + model + '。' : 'AI 设置已保存：当前为本地规则模式。', 'success');
       render();
       return;
     }
@@ -4161,6 +5180,8 @@
 
   // Android 返回键：先关闭弹层，再回到首页
   window.__onAndroidBack = function () {
+    var pkHost = document.getElementById('pickerHost');
+    if (pkHost && pkHost.innerHTML) { closeValuePicker(); return true; }
     if (document.getElementById('blockAlertHost') && document.getElementById('blockAlertHost').innerHTML) { return true; }
     if (modalHost && modalHost.innerHTML) { closeModal(); return true; }
     if (state.page !== 'home') { state.page = 'home'; render(); return true; }
