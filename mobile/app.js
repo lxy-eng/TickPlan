@@ -3034,6 +3034,7 @@
   function closeModal() {
     modalHost.innerHTML = '';
     state.addModalOpen = false; state.courseModalOpen = false; state.conflictFlow = null; state.pendingAxisWindow = null; state.courseSettingsModalOpen = false;
+    window.__suppressClick = false;
     syncModalIsolation();
   }
 
@@ -3954,7 +3955,7 @@
       '<div class="btn-row"><button class="btn block" type="button" data-action="close-modal">取消</button></div>');
   }
 
-  // 日历页长按任务 → 选择「修改」或「删除」
+  // 长按任务（首页与日历页共用）→ 选择「修改任务」或「删除任务」
   function openTaskActionMenu(id) {
     var t = null;
     loadTasks().forEach(function (x) { if (String(x.id) === String(id)) t = x; });
@@ -4518,8 +4519,9 @@
     try { if (window.getSelection) { var sel = window.getSelection(); if (sel && sel.removeAllRanges) sel.removeAllRanges(); } } catch (e) {}
   }
   document.addEventListener('pointerdown', function (event) {
-    // 首页只看不改（点圆圈仍可标记完成）；长按修改 / 删除只在日历页生效
-    if (state.page !== 'tasks') return;
+    // 首页与日历页共用同一长按菜单（openTaskActionMenu）；课程条与完成圆圈不触发长按编辑
+    if (state.page !== 'tasks' && state.page !== 'home') return;
+    if (event.target.closest && event.target.closest('.dt-status')) return;
     var rowEl = event.target.closest ? event.target.closest('.task-row:not(.is-course)') : null;
     var blockEl = event.target.closest ? event.target.closest('.dt-block') : null;
     if (!rowEl && (!blockEl || blockEl.getAttribute('data-course') === '1')) return;

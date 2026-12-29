@@ -33,7 +33,7 @@ def test_study_window_is_full_day_axis():
     assert "AXIS_START" in src and "AXIS_END" in src and "loadSlots" not in src
 
 
-def test_calendar_long_press_menu_and_edit_fields_and_home_no_edit():
+def test_home_and_calendar_share_long_press_menu_and_edit_fields():
     assert ".dt,.dt *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}" in CSS
     assert "selectstart" in JS and "clearTextSelection()" in JS
     menu = _fn_src("openTaskActionMenu")
@@ -43,7 +43,8 @@ def test_calendar_long_press_menu_and_edit_fields_and_home_no_edit():
     for token in ('id="re-title"', 'id="re-date"', 'id="re-start"', 'id="re-end"', 'id="re-priority"', 'edit-prio-pick', "修改任务"):
         assert token in modal, token
     assert 'id="rs-task"' not in modal  # 不再换任务，专注修改内容与时间
-    assert "state.page !== 'tasks'" in JS  # 首页长按不弹修改
+    assert "state.page !== 'tasks' && state.page !== 'home'" in JS  # 首页与日历共用长按菜单
+    assert "window.__suppressClick = false;" in _fn_src("closeModal")
     submit_src = JS[JS.index("if (form.id === 'reschedule-form')"):]
     assert "targetTask.priority = rsPrio" in submit_src and "findTaskConflicts(" in submit_src
     assert 'class="task-row' in JS and 'data-id="' in JS
@@ -170,7 +171,7 @@ T.openPriorityPicker(1, false);
 const prioHtml = el('modalHost').innerHTML;
 assert(prioHtml.includes('prio-option p-high') && prioHtml.includes('prio-dot') && prioHtml.includes('p-low'), '重要程度弹窗应包含有色圆点');
 
-// 5. 首页长按不弹修改；日历页长按任务总览行弹出「修改 / 删除」选择，修改四项字段并保存、删除生效
+// 5. 首页与日历页长按均调用同一「修改 / 删除」菜单；完成圆圈不触发长按
 const pointerHandlers = listeners.pointerdown || [];
 const clickHandlers = listeners.click || [];
 const submitHandlers = listeners.submit || [];
@@ -179,13 +180,22 @@ function fakeBtn(action, id, extra) {
   const elObj = { getAttribute(k) { return attrs[k] == null ? null : attrs[k]; }, classList: { toggle() {} }, setAttribute() {}, querySelector() { return null; } };
   return { target: { closest(sel) { return sel === '[data-action]' ? elObj : null; } } };
 }
-// 首页长按任务块：不弹任何修改框，也不吞掉正常点击
+// 首页长按任务条块：直接调用 openTaskActionMenu 弹出与日历相同的菜单
 T.state.page = 'home';
 el('modalHost').innerHTML = '';
-pointerHandlers.forEach(fn => fn({ target: { closest() { return { getAttribute() { return '0'; } }; } }, clientX: 1, clientY: 1 }));
+const homeBlockMock = { getAttribute(k) { return k === 'data-id' ? '1' : (k === 'data-course' ? '0' : null); } };
+pointerHandlers.forEach(fn => fn({ target: { closest(sel) { return sel === '.dt-block' ? homeBlockMock : null; } }, clientX: 1, clientY: 1 }));
 sandbox.flushTimers();
-assert(el('modalHost').innerHTML === '', '首页长按不应弹出修改框');
-assert(sandbox.window.__suppressClick === false, '首页长按不应拦截点击完成');
+assert(el('modalHost').innerHTML.includes('data-action="edit-task"') && el('modalHost').innerHTML.includes('data-action="task-delete"'), '首页长按任务条应弹出与日历一致的修改/删除菜单');
+assert(sandbox.window.__suppressClick === true, '长按后应拦截抬手带来的点击完成');
+// 按在首页完成圆圈上不弹长按菜单
+el('modalHost').innerHTML = '';
+sandbox.window.__suppressClick = false;
+const circleMock = { getAttribute() { return null; } };
+pointerHandlers.forEach(fn => fn({ target: { closest(sel) { return sel === '.dt-status' ? circleMock : (sel === '.dt-block' ? homeBlockMock : null); } }, clientX: 1, clientY: 1 }));
+sandbox.flushTimers();
+assert(el('modalHost').innerHTML === '', '长按完成圆圈不应弹出修改删除菜单');
+el('modalHost').innerHTML = '';
 
 // 日历页长按任务总览里的 id=1 任务行
 T.state.page = 'tasks';

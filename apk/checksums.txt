@@ -1,2 +1,2 @@
-4e5c7de87b7238a97f963a74efb27bf129d58916d080d0941d6922bac93c54b3 *tickplan-1.0.0.apk
-b903c6018e43cbf50b1e28423fffacb2ddd2fcc9d3cd2fe718ba7f22cf84c699 *tickplan-1.0.0-debug.apk
+4bac342a056be3006003fa35dfc2aabf63892b6c1208e8277e3a2bd8d7b88c24 *tickplan-1.0.0.apk
+a795a93e83c3b4cde6a5d133c126a943bfd498a2f5e07938390fbabab89b78bf *tickplan-1.0.0-debug.apk
