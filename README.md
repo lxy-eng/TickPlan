@@ -20,7 +20,7 @@ TickPlan 是一款本地优先的学习日程规划工具。主力形态为 **An
 | [`apk/tickplan-1.0.0-debug.apk`](apk/tickplan-1.0.0-debug.apk) | 调试签名安装包（用于开发调试，与正式版证书不同） |
 | [`apk/checksums.txt`](apk/checksums.txt) | 安装包 SHA256 校验文件 |
 
-校验值：正式版 SHA256 `eeb5ef09b6b72ddeaff44ec643ac3d9eca83fd39194dac13d3c5b5ac58e5a2d8` · 调试版 `4b194f7c7b64694e587b87f7458c6a123ea14de58c709e5866d11a34c37ea643`
+校验值：正式版 SHA256 `4e5c7de87b7238a97f963a74efb27bf129d58916d080d0941d6922bac93c54b3` · 调试版 `b903c6018e43cbf50b1e28423fffacb2ddd2fcc9d3cd2fe718ba7f22cf84c699`
 
 **安装方法**：将 `apk/tickplan-1.0.0.apk` 传到安卓手机，点击文件并允许「安装未知来源应用」即可。App 仅申请 `INTERNET` 权限（用于调用你自己配置的 AI 接口或抓取课表网址），无精确闹钟、通讯录、定位等敏感权限。首次启动为空库，不预置演示数据。相同发布签名的安装包可直接覆盖安装并保留本机数据。
 

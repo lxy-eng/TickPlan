@@ -1193,3 +1193,10 @@ body.modal-open{overflow:hidden!important;overscroll-behavior:none!important}
 .task-row.is-done .task-row-title,.task-row.is-done .task-row-time{color:var(--ink-40);text-decoration:line-through}
 .task-row.is-course .task-row-title{color:var(--ink)}
 .task-row.is-course.is-done .task-row-title,.task-row.is-course.is-done .task-row-time{color:var(--ink-40);text-decoration:line-through}
+
+/* 过期未完成任务醒目标红：珊瑚红纸底 + 红签 + 深红文字；日历总览红字加粗不加删除线（删除线仅用于已完成） */
+.dt-block.is-expired{background-color:#fad8ce;border:1.5px dashed rgba(44,44,44,.5);border-left:4px solid #e35d4c;border-left-style:solid;box-shadow:2px 2px 0 rgba(255,217,61,.32)}
+.dt-block.is-expired .dt-block-title{color:#c83325;font-weight:700}
+.dt-block.is-expired .dt-block-time{color:#c83325;font-weight:700}
+.task-row.is-expired .task-row-title{color:#d9483b;font-weight:700;text-decoration:none}
+.task-row.is-expired .task-row-time{color:#d9483b;font-weight:600}
