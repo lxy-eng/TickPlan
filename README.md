@@ -164,3 +164,7 @@ python -m pytest -q
 - [品牌图标说明](brand/README.md)
 - [APK SHA256 校验值](apk/checksums.txt)
 - [MIT 许可证](LICENSE)
+
+---
+
+<p align="center"><sub><b>说明</b>：本项目由多个 AI 模型协作完成。</sub></p>
